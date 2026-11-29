@@ -641,6 +641,13 @@ namespace {
 		return !ec;
 	}
 
+	// if ``ncp_paths`` is non-null, the un-sanitized path of every file (as
+	// a list of raw, percent-decoded path elements, first one being the
+	// file tree's top level directory) is appended to it, in the same order
+	// as files are added to ``target``. This is used by the Nodestone
+	// extension to reconstruct the HTTP URL of each file; the sanitized
+	// paths in file_storage are not usable for that because sanitization
+	// may alter characters that are legal in a URL (e.g. ':' on Windows).
 	bool extract_files2(bdecode_node const& tree,
 		file_storage& target,
 		std::string const& root_dir,
@@ -648,7 +655,8 @@ namespace {
 		char const* info_buffer,
 		bool is_multi_file,
 		int const max_directory_depth,
-		error_code& ec)
+		error_code& ec,
+		std::vector<std::vector<std::string>>* ncp_paths = nullptr)
 	{
 		if (tree.type() != bdecode_node::dict_t)
 		{
@@ -665,10 +673,13 @@ namespace {
 			bdecode_node tree;
 			std::string path;
 			int index;
+			// the un-sanitized path elements leading up to this frame. Only
+			// maintained when ``ncp_paths`` is requested.
+			std::vector<std::string> raw_path;
 		};
 
 		std::vector<stack_frame> stack;
-		stack.push_back({tree, root_dir, 0});
+		stack.push_back({tree, root_dir, 0, {}});
 
 		while (!stack.empty())
 		{
@@ -718,6 +729,14 @@ namespace {
 				{
 					return false;
 				}
+
+				if (ncp_paths)
+				{
+					std::vector<std::string> raw = frame.raw_path;
+					raw.emplace_back(e.first.string_value().data(),
+						e.first.string_value().size());
+					ncp_paths->push_back(std::move(raw));
+				}
 			}
 			else
 			{
@@ -738,7 +757,14 @@ namespace {
 				if (e.second.dict_size() > 0)
 				{
 					// note: `frame` is invalidated by push_back below; we're done with it
-					stack.push_back({e.second, std::move(path), 0});
+					std::vector<std::string> raw;
+					if (ncp_paths)
+					{
+						raw = frame.raw_path;
+						raw.emplace_back(e.first.string_value().data(),
+							e.first.string_value().size());
+					}
+					stack.push_back({e.second, std::move(path), 0, std::move(raw)});
 				}
 			}
 
@@ -1262,7 +1288,8 @@ TORRENT_VERSION_NAMESPACE_4
 					m_info_section.get(),
 					bool(files_node),
 					max_directory_depth,
-					ec))
+					ec,
+					&m_ns_file_paths))
 			{
 				// mark the torrent as invalid
 				m_files.set_piece_length(0);
@@ -1502,6 +1529,51 @@ TORRENT_VERSION_NAMESPACE_4
 			m_flags |= ssl_torrent;
 			m_ssl_cert_offset = aux::numeric_cast<std::int32_t>(ssl_cert.string_offset() - info_offset);
 			m_ssl_cert_size = ssl_cert.string_length();
+		}
+
+		// --- Nodestone (NCP) extension ---------------------------------
+		// Read the "ns-schemes" and "ns-mirrors" keys of the info-dictionary.
+		// They describe how the file tree maps onto HTTP URLs. Malformed
+		// values are ignored rather than rejecting the torrent; they are
+		// only an optimisation hint and the torrent stays valid without
+		// them. Note that these keys are part of the info-dictionary, so
+		// they are covered by the info-hash. We only ever read them.
+		if (bdecode_node const ns_schemes = info.dict_find_list("ns-schemes"))
+		{
+			m_has_ns_metadata = true;
+			for (int i = 0; i < ns_schemes.list_size(); ++i)
+			{
+				bdecode_node const item = ns_schemes.list_at(i);
+				if (item.type() != bdecode_node::string_t) continue;
+				string_view const scheme = item.string_value();
+				if (scheme.empty()) continue;
+				m_ns_schemes.emplace_back(scheme.data(), scheme.size());
+			}
+		}
+
+		if (bdecode_node const ns_mirrors = info.dict_find_dict("ns-mirrors"))
+		{
+			m_has_ns_metadata = true;
+			for (int i = 0; i < ns_mirrors.dict_size(); ++i)
+			{
+				auto const mirror = ns_mirrors.dict_at_node(i);
+				string_view const host = mirror.first.string_value();
+				if (host.empty()) continue;
+
+				bdecode_node const prefixes = mirror.second;
+				if (prefixes.type() != bdecode_node::list_t) continue;
+
+				std::vector<std::string>& prefixes_out
+					= m_ns_mirrors[std::string(host.data(), host.size())];
+				for (int k = 0; k < prefixes.list_size(); ++k)
+				{
+					bdecode_node const item = prefixes.list_at(k);
+					if (item.type() != bdecode_node::string_t) continue;
+					string_view const prefix = item.string_value();
+					if (prefix.empty()) continue;
+					prefixes_out.emplace_back(prefix.data(), prefix.size());
+				}
+			}
 		}
 
 		if (files.total_size() == 0)

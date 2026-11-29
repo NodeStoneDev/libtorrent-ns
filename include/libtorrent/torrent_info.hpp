@@ -592,6 +592,41 @@ TORRENT_VERSION_NAMESPACE_4
 		// name contains UTF-8 encoded string.
 		const std::string& name() const { return files_impl().name(); }
 
+		// --- Nodestone (NCP) extension -------------------------------------
+		// The ``ns-schemes`` and ``ns-mirrors`` keys of the info-dictionary
+		// (see the Nodestone Compass Protocol). They describe how a BitTorrent
+		// v2 torrent's file tree maps onto HTTP URLs, so that the torrent can
+		// be downloaded with HTTP web seeds without a local proxy.
+		//
+		// ``ns-schemes()`` lists the URL schemes (e.g. "https://") the file
+		// tree's first path element (the origin host) should be prefixed with.
+		// When empty, "https://" is implied. An empty vector therefore means
+		// "no NCP metadata present" *or* "use the default".
+		//
+		// ``ns-mirrors()`` maps an origin host to a list of URL prefixes that
+		// mirror the same content. They are only used for extra web seeds and
+		// do not take part in the Nodestone content identifier.
+		std::vector<std::string> const& ns_schemes() const { return m_ns_schemes; }
+		std::map<std::string, std::vector<std::string>> const& ns_mirrors() const
+		{ return m_ns_mirrors; }
+
+		// returns true if this torrent carries Nodestone web seed metadata,
+		// i.e. the info-dictionary had an ``ns-schemes`` or ``ns-mirrors`` key.
+		bool has_ns_metadata() const { return m_has_ns_metadata; }
+
+		// The raw, un-sanitized path of every file in the "file tree", as a
+		// list of path elements. The first element is the file tree's top
+		// level directory (which for Nodestone torrents is the origin host,
+		// e.g. "piston-meta.mojang.com"), followed by the remaining path
+		// elements, percent-decoded. Empty for torrents without a file tree
+		// (i.e. v1-only torrents), and indexed identically to
+		// ``layout().file_range()`` otherwise.
+		//
+		// This is used to reconstruct HTTP URLs for individual files, which
+		// is not possible from the sanitized paths in ``layout()``.
+		std::vector<std::vector<std::string>> const& ns_file_paths() const
+		{ return m_ns_file_paths; }
+
 #if TORRENT_ABI_VERSION < 4
 		// ``creation_date()`` returns the creation date of the torrent as time_t
 		// (`posix time`_). If there's no time stamp in the torrent file, 0 is
@@ -795,6 +830,17 @@ TORRENT_VERSION_NAMESPACE_4
 		// owning strings, since we only keep the info-section around, these
 		// cannot be pointers into that buffer.
 		std::vector<std::string> m_owned_collections;
+
+		// Nodestone (NCP) extension: the "ns-schemes" and "ns-mirrors" keys of
+		// the info-dictionary. They are owned copies since they are not needed
+		// by the bencode parser after construction.
+		std::vector<std::string> m_ns_schemes;
+		std::map<std::string, std::vector<std::string>> m_ns_mirrors;
+		bool m_has_ns_metadata = false;
+
+		// the un-sanitized path elements of each file in the "file tree". See
+		// ns_file_paths().
+		std::vector<std::vector<std::string>> m_ns_file_paths;
 
 #if TORRENT_ABI_VERSION <= 2
 		// if this is a merkle torrent, this is the merkle

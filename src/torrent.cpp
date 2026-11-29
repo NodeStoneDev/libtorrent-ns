@@ -52,6 +52,8 @@ see LICENSE file.
 
 #include "libtorrent/aux_/torrent.hpp"
 #include "libtorrent/aux_/ceil_div.hpp"
+#include "libtorrent/aux_/escape_string.hpp" // escape_path, trim (Nodestone web seeds)
+
 
 #ifdef TORRENT_SSL_PEERS
 #include "libtorrent/aux_/ssl_stream.hpp"
@@ -2216,6 +2218,11 @@ aux::vector<download_priority_t, piece_index_t> file_to_piece_prio(
 
 		// this will remove the piece picker, if we're done with it
 		maybe_done_flushing();
+
+		// Nodestone (NCP): the torrent's metadata is now fully available, so
+		// the file tree and the ns-schemes/ns-mirrors hints can be turned
+		// into web seeds. This is a no-op for ordinary torrents.
+		add_ns_web_seeds();
 
 		m_torrent_initialized = true;
 	}
@@ -10538,6 +10545,191 @@ namespace {
 
 		update_want_tick();
 		return &m_web_seeds.back();
+	}
+
+	namespace {
+
+		// normalizes a URL scheme from the torrent's "ns-schemes" list into
+		// the form "http" or "https". Anything unrecognized falls back to
+		// "https", matching the reference implementation of the Nodestone
+		// Compass Protocol.
+		std::string ns_normalize_scheme(string_view const raw)
+		{
+			std::string s = std::string(lt::trim(raw));
+			while (!s.empty() && (s.back() == ':' || s.back() == '/'))
+				s.pop_back();
+			for (char& c : s)
+				c = char(std::tolower(static_cast<unsigned char>(c)));
+			if (s.empty()) return {};
+			if (s != "http" && s != "https") return "https";
+			return s;
+		}
+
+		// trims a mirror prefix and strips any trailing slashes, so that a
+		// sub-path can be appended with exactly one '/'.
+		std::string ns_normalize_prefix(string_view const raw)
+		{
+			std::string s = std::string(lt::trim(raw));
+			while (!s.empty() && s.back() == '/')
+				s.pop_back();
+			return s;
+		}
+
+		// the first element of a Nodestone file tree is the origin host. It
+		// is compared case-insensitively and never carries the default port.
+		std::string ns_normalize_host(string_view const raw)
+		{
+			std::string s = std::string(lt::trim(raw));
+			for (char& c : s)
+				c = char(std::tolower(static_cast<unsigned char>(c)));
+			return s;
+		}
+
+		// builds the percent-encoded path of a file, relative to its origin
+		// host, from its raw file tree path elements. The first element (the
+		// host) is skipped.
+		std::string ns_escape_subpath(std::vector<std::string> const& segments)
+		{
+			std::string out;
+			for (std::size_t i = 1; i < segments.size(); ++i)
+			{
+				if (!out.empty()) out += '/';
+				// the file tree stores percent-decoded elements; escape_path()
+				// re-encodes everything outside RFC 3986's unreserved set and
+				// leaves '/' alone, which is exactly what is needed for a
+				// single path element.
+				out += lt::escape_path(segments[i]);
+			}
+			return out;
+		}
+	} // anonymous namespace
+
+	// Nodestone (NCP) extension.
+	//
+	// A Nodestone torrent encodes the origin HTTP URL of every file in its
+	// BitTorrent v2 file tree: the top level directory of the tree is the
+	// origin host, and the remaining path elements are the URL path. The
+	// "ns-schemes" and "ns-mirrors" keys of the info-dictionary say which
+	// schemes to use and which mirror prefixes serve the same content.
+	//
+	// This function turns that structure into ordinary web seeds, one per
+	// (host, scheme/mirror-prefix) pair, so that the torrent can be
+	// downloaded over HTTP with the engine's native range scheduling and
+	// BEP 52 merkle verification, without a local proxy. Each web seed is
+	// restricted (via `have_files`) to the files that actually live on it,
+	// and each file's request path is pinned with a redirect entry, which
+	// bypasses the regular "torrent name / file path" URL construction.
+	void torrent::add_ns_web_seeds()
+	{
+		TORRENT_ASSERT(is_single_thread());
+
+		if (!m_torrent_file || !m_torrent_file->is_valid()) return;
+		if (!m_torrent_file->has_ns_metadata()) return;
+
+		file_storage const& fs = m_torrent_file->layout();
+		auto const& file_paths = m_torrent_file->ns_file_paths();
+		// nothing to do for v1-only torrents (no file tree), or if the file
+		// tree and file storage somehow disagree in length.
+		//
+		// `ns_file_paths` holds one entry per *leaf* of the file tree, so pad
+		// files (which file_storage synthesises to align pieces) have no
+		// entry. Count the real files to validate the pairing.
+		int real_files = 0;
+		for (file_index_t const i : fs.file_range())
+			if (!fs.pad_file_at(i)) ++real_files;
+		if (file_paths.empty()) return;
+		if (int(file_paths.size()) != real_files) return;
+
+		std::vector<std::string> schemes;
+		for (auto const& raw : m_torrent_file->ns_schemes())
+		{
+			std::string const s = ns_normalize_scheme(raw);
+			if (s.empty()) continue;
+			if (std::find(schemes.begin(), schemes.end(), s) != schemes.end()) continue;
+			schemes.push_back(s);
+		}
+		if (schemes.empty()) schemes.push_back("https");
+
+		// mirror prefixes, keyed by their (normalized) origin host
+		std::map<std::string, std::vector<std::string>> mirror_prefixes;
+		for (auto const& [raw_host, raw_prefixes] : m_torrent_file->ns_mirrors())
+		{
+			std::string const host = ns_normalize_host(raw_host);
+			if (host.empty()) continue;
+			std::vector<std::string>& out = mirror_prefixes[host];
+			for (auto const& raw : raw_prefixes)
+			{
+				std::string const prefix = ns_normalize_prefix(raw);
+				if (prefix.empty()) continue;
+				if (std::find(out.begin(), out.end(), prefix) != out.end()) continue;
+				out.push_back(prefix);
+			}
+		}
+
+		int num_added = 0;
+
+		// registers (or finds) one web seed and restricts it to `file`.
+		auto const attach = [&](std::string const& base, file_index_t const file
+			, std::string const& rel_path)
+		{
+			web_seed_t* web = add_web_seed(base, {}, {}, ephemeral);
+			if (web == nullptr) return;
+
+			if (web->have_files.empty())
+			{
+				// a web seed we're adding now only has the files we're
+				// explicitly marking. Starting from "none" means the seed is
+				// not considered interesting until at least one file is
+				// marked, so we must mark this one before returning.
+				web->have_files.resize(fs.num_files(), false);
+			}
+			if (!web->have_files.get_bit(file))
+			{
+				web->have_files.set_bit(file);
+				++num_added;
+			}
+			web->ns_paths[file] = rel_path;
+		};
+
+		// `ns_file_paths` is dense (one entry per non-pad file, in file order),
+		// while `i` counts pad files too, so walk a parallel index.
+		std::size_t ns_index = 0;
+		for (file_index_t const i : fs.file_range())
+		{
+			if (fs.pad_file_at(i)) continue;
+			if (ns_index >= file_paths.size()) break;
+			std::vector<std::string> const& segments = file_paths[ns_index];
+			++ns_index;
+			// need at least a host and one path element
+			if (segments.size() < 2) continue;
+
+			std::string const host = ns_normalize_host(segments[0]);
+			if (host.empty()) continue;
+
+			std::string const subpath = ns_escape_subpath(segments);
+			if (subpath.empty()) continue;
+
+			// the origin server, once per configured scheme. Web seed URLs
+			// are deduplicated on their full URL, so a torrent with several
+			// http/https schemes yields one seed per scheme.
+			for (auto const& scheme : schemes)
+				attach(scheme + "://" + host + "/", i, subpath);
+
+			// and the mirrors for this host, if any. These are purely for
+			// acceleration; the origin above stays in the list.
+			auto const mirrors = mirror_prefixes.find(host);
+			if (mirrors == mirror_prefixes.end()) continue;
+			for (auto const& prefix : mirrors->second)
+				attach(prefix + "/", i, subpath);
+		}
+
+#ifndef TORRENT_DISABLE_LOGGING
+		if (num_added > 0)
+		{
+			debug_log("added Nodestone web seeds: %d file mappings (%d hosts)"
+				, num_added, int(m_web_seeds.size()));
+		}
+#endif
 	}
 
 	void torrent::set_session_paused(bool const b)

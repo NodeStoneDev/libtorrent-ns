@@ -94,7 +94,11 @@ web_peer_connection::web_peer_connection(peer_connection_args& pack
 	prefer_contiguous_blocks(preferred_size / tor->block_size());
 
 	auto t = associated_torrent().lock();
-	bool const single_file_request = t->torrent_file().num_files() == 1;
+	// a web seed created from Nodestone (NCP) metadata always maps its files
+	// to explicit URL paths (see web_seed_t::ns_paths), so it must never be
+	// treated as a single-file web seed even if the torrent has one file.
+	bool const single_file_request = t->torrent_file().num_files() == 1
+		&& web.ns_paths.empty();
 
 	if (!single_file_request)
 	{
@@ -468,7 +472,8 @@ void web_peer_connection::write_request(peer_request const& r)
 		, static_cast<int>(pr.piece), pr.start + pr.length);
 #endif
 
-	bool const single_file_request = t->torrent_file().num_files() == 1;
+	bool const single_file_request = t->torrent_file().num_files() == 1
+		&& m_web->ns_paths.empty();
 	int const proxy_type = m_settings.get_int(settings_pack::proxy_type);
 	bool const using_proxy = (proxy_type == settings_pack::http
 		|| proxy_type == settings_pack::http_pw) && !m_ssl;
@@ -540,8 +545,20 @@ void web_peer_connection::write_request(peer_request const& r)
 				request += m_url;
 			}
 
+			auto const ns_path = m_web->ns_paths.find(f.file_index);
 			auto redirection = m_web->redirects.find(f.file_index);
-			if (redirection != m_web->redirects.end())
+			if (ns_path != m_web->ns_paths.end())
+			{
+				// Nodestone (NCP): the file's URL path is relative to this web
+				// seed's base URL. m_path (and m_url, when using a proxy) ends
+				// with a '/' for multi-file torrents, which is exactly the
+				// separator needed here. The path is already percent-encoded,
+				// so it must not be escaped again.
+				if (!using_proxy)
+					request += m_path;
+				request += ns_path->second;
+			}
+			else if (redirection != m_web->redirects.end())
 			{
 				auto const& redirect = redirection->second;
 				// in case of http proxy "request" already contains m_url with trailing slash, so let's skip dup slash

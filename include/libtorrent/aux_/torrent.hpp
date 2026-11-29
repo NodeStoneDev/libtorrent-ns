@@ -205,6 +205,14 @@ namespace libtorrent::aux {
 		// relative to the web seed hostname root.
 		std::map<file_index_t, std::string> redirects;
 
+		// Nodestone (NCP) extension: maps a file index to the percent-encoded
+		// URL path of that file *relative* to this web seed's base URL. When
+		// an entry exists, the request path is built from the web seed's base
+		// path plus this value, instead of from the torrent's name and the
+		// file's (sanitized) path in file_storage. This is what lets a
+		// Nodestone torrent map its BitTorrent v2 file tree onto HTTP URLs.
+		std::map<file_index_t, std::string> ns_paths;
+
 		// if this bitfield is non-empty, it represents the files this web server
 		// has.
 		typed_bitfield<file_index_t> have_files;
@@ -229,6 +237,7 @@ namespace libtorrent::aux {
 			restart_request = std::move(rhs.restart_request);
 			restart_piece = std::move(rhs.restart_piece);
 			redirects = std::move(rhs.redirects);
+			ns_paths = std::move(rhs.ns_paths);
 			have_files = std::move(rhs.have_files);
 			return *this;
 		}
@@ -746,6 +755,13 @@ namespace libtorrent::aux {
 			, std::string const& auth = std::string()
 			, web_seed_t::headers_t const& extra_headers = web_seed_entry::headers_t()
 			, web_seed_flag_t flags = {});
+
+		// Nodestone (NCP) extension: if the torrent's info-dictionary carries
+		// "ns-schemes" and/or "ns-mirrors", add web seeds for the origin host
+		// (and its mirrors) of every file in the "file tree", mapping each
+		// file onto its HTTP URL. This is what makes a Nodestone torrent
+		// downloadable over plain HTTP without a local proxy.
+		void add_ns_web_seeds();
 
 		// same as add_web_seed(), for a URL another web seed redirected to.
 		// redirect_depth is the number of redirects that led to it
