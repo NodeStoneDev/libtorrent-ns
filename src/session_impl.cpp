@@ -33,6 +33,7 @@ see LICENSE file.
 #include <cctype>
 #include <cstdio> // for snprintf
 #include <cinttypes> // for PRId64 et.al.
+#include <cstdlib> // for std::getenv (Nodestone CA bundle)
 #include <functional>
 #include <type_traits>
 #include <numeric> // for accumulate
@@ -613,6 +614,31 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 		SSL_CTX* ssl_ctx = m_ssl_ctx.native_handle();
 		SSL_CTX_set_cert_store(ssl_ctx, store);
 #endif
+
+		// --- Nodestone: explicit CA bundle for HTTPS web seeds ---
+		// The default verify path compiled into the TLS backend is often wrong
+		// once the binary is moved to another machine or drive (the Windows
+		// OpenSSL/curl builds the NodeStone SDK ships with hard-code a
+		// /mingw64/etc/... path that then resolves against the current drive),
+		// and the Windows certificate-store import below is best effort and can
+		// silently fail. The NodeStone SDK therefore points the session at a
+		// bundle it ships with through one of these environment variables.
+		{
+			static char const* const ca_env[] = {
+				"NODESTONE_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", nullptr};
+			for (int i = 0; ca_env[i] != nullptr; ++i)
+			{
+				char const* const path = std::getenv(ca_env[i]);
+				if (path == nullptr || path[0] == '\0') continue;
+				error_code ca_ec;
+				m_ssl_ctx.load_verify_file(path, ca_ec);
+#ifndef TORRENT_DISABLE_LOGGING
+				if (ca_ec) session_log("SSL load_verify_file(\"%s\") failed: %s", path, ca_ec.message().c_str());
+				else session_log("SSL loaded CA bundle from %s (%s)", path, ca_env[i]);
+#endif
+				if (!ca_ec) break;
+			}
+		}
 #ifdef __APPLE__
 		m_ssl_ctx.load_verify_file("/etc/ssl/cert.pem", ec);
 #ifndef TORRENT_DISABLE_LOGGING
@@ -1143,7 +1169,7 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 		// it's OK to detach the threads here. The disk_io_thread
 		// has an internal counter and won't release the network
 		// thread until they're all dead (via m_work).
-		m_disk_thread->abort(false);
+		m_disk_thread->abort(true);
 
 		// now it's OK for the network thread to exit
 		m_work.reset();
