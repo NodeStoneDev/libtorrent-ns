@@ -1,0 +1,139 @@
+name: Nodestone
+
+# The workflows inherited from upstream (.github/workflows/linux.yml,
+# windows.yml, ...) gate their push trigger on the upstream branches
+# (RC_2_1, master). This fork works on a single long-lived branch called NS, so
+# a push here has never triggered any of them: the Nodestone patch has had no
+# CI of its own until this workflow.
+#
+# Scope: build with asserts and tests enabled, then run the Nodestone
+# regression tests plus the two upstream suites the patch touches most
+# (metainfo parsing and torrent creation). The fork is consumed from source by
+# NodeStoneSDK, so a compile break here is immediately a broken native bundle.
+#
+# Only push to NS is used as a trigger, not pull_request: the inherited
+# workflows have an unscoped pull_request trigger, so every PR would also start
+# a dozen b2-based builds we do not maintain. This fork works by pushing
+# directly to NS.
+
+on:
+   push:
+      branches: [ NS ]
+   workflow_dispatch:
+
+concurrency:
+   group: ${{ github.workflow }}-${{ github.ref }}
+   cancel-in-progress: true
+
+permissions:
+   contents: read
+
+jobs:
+
+   linux:
+      name: linux x64
+      runs-on: ubuntu-24.04
+      timeout-minutes: 60
+      steps:
+      - uses: actions/checkout@v5
+        with:
+           submodules: false
+           fetch-depth: 1
+
+      # only deps/try_signal is needed by the configuration below; the other
+      # submodules are for GnuTLS and WebTorrent builds
+      - name: fetch try_signal
+        run: git submodule update --init --depth 1 deps/try_signal
+
+      - name: install dependencies
+        timeout-minutes: 10
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 \
+            update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential ninja-build cmake libboost-dev libboost-system-dev \
+            libssl-dev pkg-config ca-certificates
+
+      - name: configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -Dasserts=ON \
+            -Dbuild_tests=ON \
+            -Dbuild_examples=OFF \
+            -Dbuild_tools=OFF \
+            -Dwebtorrent=OFF \
+            -Dpython-bindings=OFF \
+            -Ddeprecated-functions=OFF
+
+      - name: build
+        run: |
+          cmake --build build -j "$(nproc)" \
+            --target test_nodestone test_torrent_info test_create_torrent
+
+      - name: test
+        run: |
+          ctest --test-dir build --output-on-failure \
+            -R 'test_nodestone|test_torrent_info|test_create_torrent'
+
+   windows:
+      name: windows x64
+      runs-on: windows-latest
+      timeout-minutes: 90
+      defaults:
+         run:
+            shell: msys2 {0}
+      steps:
+      - uses: actions/checkout@v5
+        with:
+           submodules: false
+           fetch-depth: 1
+
+      # UCRT64 matches the toolchain NodeStoneSDK's native bundle is built
+      # with, so anything that passes here links against the same runtime.
+      - uses: msys2/setup-msys2@v2
+        with:
+           msystem: UCRT64
+           update: false
+           install: >-
+              git
+              mingw-w64-ucrt-x86_64-gcc
+              mingw-w64-ucrt-x86_64-cmake
+              mingw-w64-ucrt-x86_64-ninja
+              mingw-w64-ucrt-x86_64-boost
+              mingw-w64-ucrt-x86_64-openssl
+              mingw-w64-ucrt-x86_64-pkgconf
+
+      # only deps/try_signal is needed by the configuration below; the other
+      # submodules are for GnuTLS and WebTorrent builds
+      - name: fetch try_signal
+        run: git submodule update --init --depth 1 deps/try_signal
+
+      - name: configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -Dasserts=ON \
+            -DCMAKE_PREFIX_PATH=/ucrt64 \
+            -DOPENSSL_ROOT_DIR=/ucrt64 \
+            -Dbuild_tests=ON \
+            -Dbuild_examples=OFF \
+            -Dbuild_tools=OFF \
+            -Dwebtorrent=OFF \
+            -Dpython-bindings=OFF \
+            -Ddeprecated-functions=OFF
+
+      - name: build
+        run: |
+          cmake --build build -j "$(nproc)" \
+            --target test_nodestone test_torrent_info test_create_torrent
+
+      - name: test
+        run: |
+          # the test executables live in build/test while libtorrent-rasterbar.dll
+          # sits in build; Windows only searches the executable's own directory
+          # and PATH, so the build root has to be on PATH explicitly
+          export PATH="$PWD/build:$PATH"
+          ctest --test-dir build --output-on-failure \
+            -R 'test_nodestone|test_torrent_info|test_create_torrent'

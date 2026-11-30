@@ -1,0 +1,770 @@
+/*
+
+Copyright (c) 2026, NodeStone contributors
+All rights reserved.
+
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
+*/
+
+// Regression tests for the Nodestone (NCP) extension to libtorrent:
+//
+//   * the "ns-schemes" / "ns-mirrors" keys of the info-dictionary
+//     (torrent_info::ns_schemes(), ns_mirrors(), has_ns_metadata())
+//   * the raw file-tree paths collected while parsing
+//     (torrent_info::ns_file_paths())
+//   * the translation of that metadata into web seeds, observable through
+//     torrent_handle::url_seeds()
+//
+// These are the only automated checks covering the fork's own patch, so they
+// deliberately pin the exact URL shapes the NodeStone SDK and clients rely on.
+// Keep them in sync with NodeStoneSDK/docs/libtorrent-patch.md.
+
+#include "libtorrent/add_torrent_params.hpp"
+#include "libtorrent/bencode.hpp"
+#include "libtorrent/create_torrent.hpp"
+#include "libtorrent/entry.hpp"
+#include "libtorrent/error_code.hpp"
+#include "libtorrent/hasher.hpp"
+#include "libtorrent/load_torrent.hpp"
+#include "libtorrent/session.hpp"
+#include "libtorrent/sha1_hash.hpp"
+#include "libtorrent/span.hpp"
+#include "libtorrent/torrent_flags.hpp"
+#include "libtorrent/torrent_handle.hpp"
+#include "libtorrent/torrent_info.hpp"
+
+#include "settings.hpp"
+#include "test.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+using namespace lt;
+
+namespace {
+
+	// The smallest piece size BitTorrent v2 allows.
+	constexpr int ns_piece_size = 16 * 1024;
+
+	// One fixture file: the path below the torrent's name (its first element
+	// being the origin host, as Nodestone specifies) and the bytes stored in
+	// it. The content only matters through the v2 hashes, but keeping it
+	// distinct per file makes a failure easier to attribute.
+	struct ns_file
+	{
+		std::string path;
+		std::string content;
+	};
+
+	std::string ns_blob(char const seed, int const size)
+	{
+		std::string out;
+		out.reserve(std::size_t(size));
+		for (int i = 0; i < size; ++i)
+			out.push_back(char(seed + char(i % 7)));
+		return out;
+	}
+
+	sha256_hash ns_hash_pair(sha256_hash const& left, sha256_hash const& right)
+	{
+		hasher256 h;
+		h.update(left.data(), sha256_hash::size());
+		h.update(right.data(), sha256_hash::size());
+		return h.final();
+	}
+
+	// Number of Merkle leaves for a piece: the next power of two at or above
+	// the number of 16 KiB blocks in it (BEP 52 pads the last piece's tree).
+	int ns_num_leafs(int const blocks)
+	{
+		int n = 1;
+		while (n < blocks) n <<= 1;
+		return n;
+	}
+
+	sha256_hash ns_merkle_root(std::vector<sha256_hash> leaves)
+	{
+		// every call to set_hash2() needs a non-zero hash, and an all-zero
+		// leaf would make the whole root look "unset" to libtorrent
+		for (auto& l : leaves)
+			if (l.is_all_zeros()) l = sha256_hash::max();
+
+		while (leaves.size() > 1)
+		{
+			std::vector<sha256_hash> next;
+			next.reserve(leaves.size() / 2);
+			for (std::size_t i = 0; i + 1 < leaves.size(); i += 2)
+				next.push_back(ns_hash_pair(leaves[i], leaves[i + 1]));
+			leaves.swap(next);
+		}
+		return leaves.front();
+	}
+
+	// Fills in the v2 piece hashes of `t` from the in-memory contents.
+	//
+	// libtorrent's own set_piece_hashes() reads the files from disk through a
+	// background disk-io thread pool. Keeping these tests hermetic is worth
+	// the few lines here, and it mirrors what NodeStoneSDK's end-to-end suite
+	// does for the same reason.
+	void ns_fill_v2_hashes(create_torrent& t, std::map<std::string, std::string> const& contents)
+	{
+		int const blocks_per_piece = ns_piece_size / default_block_size;
+
+		auto const& files = t.file_list();
+		for (file_index_t const f : t.file_range())
+		{
+			if (files[f].flags & file_storage::flag_pad_file) continue;
+
+			auto const found = contents.find(files[f].filename);
+			TEST_CHECK(found != contents.end());
+			if (found == contents.end()) continue;
+			std::string const& data = found->second;
+
+			int const num_pieces = int((data.size() + ns_piece_size - 1) / ns_piece_size);
+			bool const short_file = data.size() < std::size_t(ns_piece_size);
+
+			for (int piece = 0; piece < num_pieces; ++piece)
+			{
+				// a file smaller than one piece pads its merkle tree to the
+				// next power of two of its block count; larger files always
+				// use a full piece worth of leaves
+				std::size_t const num_leaves = short_file
+					? std::size_t(ns_num_leafs(int((data.size() + default_block_size - 1) / default_block_size)))
+					: std::size_t(blocks_per_piece);
+				std::vector<sha256_hash> leaves(num_leaves);
+
+				for (int block = 0; block < blocks_per_piece; ++block)
+				{
+					std::size_t const offset = std::size_t(piece) * ns_piece_size
+						+ std::size_t(block) * default_block_size;
+					if (offset >= data.size()) break;
+					std::size_t const len = std::min<std::size_t>(
+						std::size_t(default_block_size), data.size() - offset);
+					leaves[std::size_t(block)] = hasher256(
+						span<char const>(data.data() + offset, int(len))).final();
+				}
+
+				t.set_hash2(f, piece_index_t::diff_type(piece), ns_merkle_root(std::move(leaves)));
+			}
+		}
+	}
+
+	// Builds a Nodestone torrent: a BitTorrent v2-only metainfo file whose
+	// info-dictionary carries "ns-schemes" and "ns-mirrors" alongside the file
+	// tree that encodes each file's origin URL.
+	std::vector<char> ns_make_torrent(std::string const& name
+		, std::vector<ns_file> const& files
+		, std::vector<std::string> const& schemes
+		, std::map<std::string, std::vector<std::string>> const& mirrors)
+	{
+		std::map<std::string, std::string> contents;
+		std::vector<create_file_entry> entries;
+		entries.reserve(files.size());
+		for (auto const& f : files)
+		{
+			std::string const path = name + "/" + f.path;
+			entries.emplace_back(path, std::int64_t(f.content.size()));
+			contents.emplace(path, f.content);
+		}
+
+		create_torrent t(std::move(entries), ns_piece_size, create_torrent::v2_only);
+		ns_fill_v2_hashes(t, contents);
+
+		// The extension keys live inside "info", so they are covered by the
+		// v2 info-hash just like any other info-dictionary field.
+		entry torrent = t.generate();
+		entry& info = torrent["info"];
+
+		entry scheme_list(entry::list_type{});
+		for (auto const& s : schemes)
+			scheme_list.list().emplace_back(s);
+		info["ns-schemes"] = std::move(scheme_list);
+
+		entry mirror_dict(entry::dictionary_type{});
+		for (auto const& mirror : mirrors)
+		{
+			entry prefix_list(entry::list_type{});
+			for (auto const& p : mirror.second)
+				prefix_list.list().emplace_back(p);
+			mirror_dict[mirror.first] = std::move(prefix_list);
+		}
+		info["ns-mirrors"] = std::move(mirror_dict);
+
+		return bencode(torrent);
+	}
+
+	// the same file tree as ns_make_torrent() but without any Nodestone keys:
+	// the control case, where the extension must stay completely inert
+	std::vector<char> ns_make_plain_torrent(std::string const& name, std::vector<ns_file> const& files)
+	{
+		std::map<std::string, std::string> contents;
+		std::vector<create_file_entry> entries;
+		entries.reserve(files.size());
+		for (auto const& f : files)
+		{
+			std::string const path = name + "/" + f.path;
+			entries.emplace_back(path, std::int64_t(f.content.size()));
+			contents.emplace(path, f.content);
+		}
+
+		create_torrent t(std::move(entries), ns_piece_size, create_torrent::v2_only);
+		ns_fill_v2_hashes(t, contents);
+		return bencode(t.generate());
+	}
+
+	// a BitTorrent v1-only torrent carrying Nodestone keys: there is no file
+	// tree to read origin URLs from, so the extension must stay inert
+	std::vector<char> ns_make_v1_torrent(std::string const& name, std::string const& content)
+	{
+		std::vector<create_file_entry> entries;
+		entries.emplace_back(name, std::int64_t(content.size()));
+
+		create_torrent t(std::move(entries), ns_piece_size, create_torrent::v1_only);
+		for (piece_index_t const i : t.piece_range())
+			t.set_hash(i, sha1_hash::max());
+
+		entry torrent = t.generate();
+		entry& info = torrent["info"];
+		entry scheme_list(entry::list_type{});
+		scheme_list.list().emplace_back("https");
+		info["ns-schemes"] = std::move(scheme_list);
+		return bencode(torrent);
+	}
+
+	std::shared_ptr<torrent_info const> ns_parse(std::vector<char> const& bytes)
+	{
+		error_code ec;
+		add_torrent_params atp = load_torrent_buffer(
+			span<char const>(bytes.data(), int(bytes.size())), ec, load_torrent_limits{});
+		TEST_CHECK(!ec);
+		if (ec) std::printf("  parse error: %s\n", ec.message().c_str());
+		TEST_CHECK(atp.ti != nullptr);
+		if (atp.ti) TEST_CHECK(atp.ti->is_valid());
+		return atp.ti;
+	}
+
+	// Adds an already-parsed torrent to a fresh session and returns the handle.
+	//
+	// torrent::init() — and with it add_ns_web_seeds() — runs synchronously
+	// inside session::add_torrent(), so the web seeds are in place by the time
+	// this returns. The torrent is left paused and is not hash-checked, so a
+	// test never opens a socket or touches the disk for content that is not
+	// there.
+	torrent_handle ns_add(session& ses, std::shared_ptr<torrent_info const> const& ti)
+	{
+		add_torrent_params p;
+		p.ti = ti;
+		p.save_path = ".";
+		p.flags &= ~torrent_flags::auto_managed;
+		p.flags |= torrent_flags::paused;
+		p.flags |= torrent_flags::no_verify_files;
+		return ses.add_torrent(p);
+	}
+
+	void ns_print_seeds(std::set<std::string> const& seeds)
+	{
+		for (auto const& u : seeds) std::printf("  seed: %s\n", u.c_str());
+	}
+
+	// settings_pack::ns_source_filter restricts which of the two delivery paths
+	// a torrent may use; 0 (both) is the default the other tests rely on.
+	settings_pack ns_settings(int const source_filter)
+	{
+		settings_pack pack = settings();
+		pack.set_int(settings_pack::ns_source_filter, source_filter);
+		return pack;
+	}
+
+} // anonymous namespace
+
+// ---------------------------------------------------------------------------
+// Parsing of the two info-dictionary keys
+// ---------------------------------------------------------------------------
+
+TORRENT_TEST(ns_metadata_absent)
+{
+	// an ordinary v2 torrent must look exactly like it did before the patch
+	auto const bytes = ns_make_plain_torrent("plain"
+		, {{"origin.example/a/file.bin", ns_blob('a', 4096)}});
+	auto const ti = ns_parse(bytes);
+	if (!ti)
+	{
+		return;
+	}
+
+	TEST_CHECK(!ti->has_ns_metadata());
+	TEST_CHECK(ti->ns_schemes().empty());
+	TEST_CHECK(ti->ns_mirrors().empty());
+	// the raw paths come from the file tree, not from the extension keys, so
+	// they are collected even for torrents that carry no Nodestone metadata
+	TEST_EQUAL(int(ti->ns_file_paths().size()), 1);
+}
+
+TORRENT_TEST(ns_metadata_schemes_and_mirrors)
+{
+	auto const bytes = ns_make_torrent("meta"
+		, {{"piston-meta.mojang.com/v1/packages/client.json", ns_blob('b', 300)}
+			, {"launcher.mojang.com/mc/game/1.21/client.jar", ns_blob('c', 200)}}
+		, {"https", "http"}
+		, {{"piston-meta.mojang.com", {"http://mirror-a.example/", "http://mirror-b.example/mc"}}
+			, {"launcher.mojang.com", {"http://mirror-c.example"}}});
+
+	auto const ti = ns_parse(bytes);
+	if (!ti)
+	{
+		return;
+	}
+
+	TEST_CHECK(ti->has_ns_metadata());
+
+	// the list is returned verbatim, in metainfo order
+	TEST_EQUAL(int(ti->ns_schemes().size()), 2);
+	if (ti->ns_schemes().size() == 2)
+	{
+		TEST_EQUAL(ti->ns_schemes()[0], "https");
+		TEST_EQUAL(ti->ns_schemes()[1], "http");
+	}
+
+	TEST_EQUAL(int(ti->ns_mirrors().size()), 2);
+	auto const a = ti->ns_mirrors().find("piston-meta.mojang.com");
+	TEST_CHECK(a != ti->ns_mirrors().end());
+	if (a != ti->ns_mirrors().end())
+	{
+		TEST_EQUAL(int(a->second.size()), 2);
+		if (a->second.size() == 2)
+		{
+			TEST_EQUAL(a->second[0], "http://mirror-a.example/");
+			TEST_EQUAL(a->second[1], "http://mirror-b.example/mc");
+		}
+	}
+
+	auto const c = ti->ns_mirrors().find("launcher.mojang.com");
+	TEST_CHECK(c != ti->ns_mirrors().end());
+	if (c != ti->ns_mirrors().end())
+	{
+		TEST_EQUAL(int(c->second.size()), 1);
+		if (c->second.size() == 1)
+			TEST_EQUAL(c->second[0], "http://mirror-c.example");
+	}
+}
+
+TORRENT_TEST(ns_metadata_raw_file_paths)
+{
+	// ns_file_paths() must hand back the *unsanitized* path elements, with the
+	// origin host first, in the same order as the non-pad files in
+	// file_storage. The ':' below is the reason the raw path is kept at all:
+	// sanitize_append_path_element() rewrites it on Windows, which would
+	// corrupt the reconstructed URL.
+	auto const bytes = ns_make_torrent("raw"
+		, {{"127.0.0.1/v1/packages/client.json", ns_blob('d', 100)}
+			, {"127.0.0.2:8443/mc/game/version_manifest_v2.json", ns_blob('e', 150)}}
+		, {"https"}, {});
+
+	auto const ti = ns_parse(bytes);
+	if (!ti)
+	{
+		return;
+	}
+
+	TEST_CHECK(ti->has_ns_metadata());
+
+	auto const& paths = ti->ns_file_paths();
+	TEST_EQUAL(int(paths.size()), 2);
+	if (paths.size() != 2)
+	{
+		return;
+	}
+
+	TEST_EQUAL(int(paths[0].size()), 4);
+	if (paths[0].size() == 4)
+	{
+		TEST_EQUAL(paths[0][0], "127.0.0.1");
+		TEST_EQUAL(paths[0][1], "v1");
+		TEST_EQUAL(paths[0][2], "packages");
+		TEST_EQUAL(paths[0][3], "client.json");
+	}
+
+	// the port survives in the raw path even though ':' is not a legal
+	// filename character on Windows
+	TEST_EQUAL(int(paths[1].size()), 4);
+	if (paths[1].size() == 4)
+	{
+		TEST_EQUAL(paths[1][0], "127.0.0.2:8443");
+		TEST_EQUAL(paths[1][1], "mc");
+		TEST_EQUAL(paths[1][2], "game");
+		TEST_EQUAL(paths[1][3], "version_manifest_v2.json");
+	}
+}
+
+TORRENT_TEST(ns_metadata_malformed_values_are_ignored)
+{
+	// the parser is documented to ignore malformed hints rather than reject
+	// the torrent: they are an optimisation, and the torrent stays usable
+	// without them
+	auto bytes = ns_make_torrent("malformed"
+		, {{"origin.example/a/file.bin", ns_blob('f', 120)}}, {"https"}, {});
+	{
+		error_code ec;
+		entry copy = bdecode(bytes, ec);
+		TEST_CHECK(!ec);
+		if (ec)
+		{
+			return;
+		}
+
+		entry& info = copy["info"];
+		// wrong types for both keys
+		info["ns-schemes"] = 42;
+		info["ns-mirrors"] = "not-a-dictionary";
+		bytes = bencode(copy);
+	}
+
+	auto const ti = ns_parse(bytes);
+	if (!ti)
+	{
+		return;
+	}
+
+	// the keys were present but unreadable, so the flag is not set and
+	// nothing is registered
+	TEST_CHECK(!ti->has_ns_metadata());
+	TEST_CHECK(ti->ns_schemes().empty());
+	TEST_CHECK(ti->ns_mirrors().empty());
+	// the file tree itself is untouched, so the raw paths still exist
+	TEST_EQUAL(int(ti->ns_file_paths().size()), 1);
+}
+
+TORRENT_TEST(ns_metadata_skips_empty_entries)
+{
+	auto bytes = ns_make_torrent("empties"
+		, {{"origin.example/a/file.bin", ns_blob('g', 120)}}, {"https"}, {});
+	{
+		error_code ec;
+		entry copy = bdecode(bytes, ec);
+		TEST_CHECK(!ec);
+		if (ec)
+		{
+			return;
+		}
+
+		entry& info = copy["info"];
+
+		entry scheme_list(entry::list_type{});
+		scheme_list.list().emplace_back("");
+		scheme_list.list().emplace_back("https");
+		info["ns-schemes"] = std::move(scheme_list);
+
+		entry prefixes(entry::list_type{});
+		prefixes.list().emplace_back("");
+		prefixes.list().emplace_back("http://mirror.example/");
+		entry mirror_dict(entry::dictionary_type{});
+		mirror_dict[""] = prefixes;
+		info["ns-mirrors"] = std::move(mirror_dict);
+
+		bytes = bencode(copy);
+	}
+
+	auto const ti = ns_parse(bytes);
+	if (!ti)
+	{
+		return;
+	}
+
+	TEST_CHECK(ti->has_ns_metadata());
+	TEST_EQUAL(int(ti->ns_schemes().size()), 1);
+	if (ti->ns_schemes().size() == 1) TEST_EQUAL(ti->ns_schemes()[0], "https");
+	// the empty host is dropped entirely, together with its prefixes
+	TEST_CHECK(ti->ns_mirrors().empty());
+}
+
+// ---------------------------------------------------------------------------
+// Web seed injection
+// ---------------------------------------------------------------------------
+
+TORRENT_TEST(ns_web_seeds_per_scheme_and_host)
+{
+	// one seed per (host, scheme) pair: two hosts and two schemes give four,
+	// and each URL is the bare origin root — the per-file path is carried
+	// separately in web_seed_t::ns_paths
+	auto const bytes = ns_make_torrent("seeds"
+		, {{"piston-meta.mojang.com/v1/packages/client.json", ns_blob('h', 100)}
+			, {"launcher.mojang.com/mc/game/1.21/client.jar", ns_blob('i', 250)}}
+		, {"https", "http"}, {});
+
+	session ses(settings());
+	torrent_handle const h = ns_add(ses, ns_parse(bytes));
+
+	std::set<std::string> const expected{
+		"https://piston-meta.mojang.com/",
+		"http://piston-meta.mojang.com/",
+		"https://launcher.mojang.com/",
+		"http://launcher.mojang.com/",
+	};
+	std::set<std::string> const got = h.url_seeds();
+	TEST_CHECK(got == expected);
+	if (got != expected) ns_print_seeds(got);
+}
+
+TORRENT_TEST(ns_web_seeds_mirrors_added_alongside_origin)
+{
+	// mirrors are purely for acceleration: the origin stays, and each mirror
+	// prefix becomes its own seed. Host keys are matched case-insensitively
+	// and prefixes are normalized by stripping trailing slashes.
+	auto const bytes = ns_make_torrent("mirrors"
+		, {{"piston-meta.mojang.com/v1/packages/client.json", ns_blob('j', 100)}}
+		, {"https"}
+		, {{"PISTON-META.MOJANG.COM", {"http://mirror-a.example//"}}});
+
+	session ses(settings());
+	torrent_handle const h = ns_add(ses, ns_parse(bytes));
+
+	std::set<std::string> const expected{
+		"https://piston-meta.mojang.com/",
+		"http://mirror-a.example/",
+	};
+	std::set<std::string> const got = h.url_seeds();
+	TEST_CHECK(got == expected);
+	if (got != expected) ns_print_seeds(got);
+}
+
+TORRENT_TEST(ns_web_seeds_default_scheme_is_https)
+{
+	// with an empty "ns-schemes" list the implementation falls back to https,
+	// which is what the protocol reference specifies
+	auto const bytes = ns_make_torrent("noschemes"
+		, {{"origin.example/a/file.bin", ns_blob('k', 100)}}, {}, {});
+
+	session ses(settings());
+	torrent_handle const h = ns_add(ses, ns_parse(bytes));
+
+	std::set<std::string> const expected{"https://origin.example/"};
+	std::set<std::string> const got = h.url_seeds();
+	TEST_CHECK(got == expected);
+	if (got != expected) ns_print_seeds(got);
+}
+
+TORRENT_TEST(ns_web_seeds_unknown_scheme_falls_back_to_https)
+{
+	// an unrecognized scheme is coerced to https rather than producing an
+	// unusable URL
+	auto const bytes = ns_make_torrent("weirdscheme"
+		, {{"origin.example/a/file.bin", ns_blob('l', 100)}}, {"ipfs"}, {});
+
+	session ses(settings());
+	torrent_handle const h = ns_add(ses, ns_parse(bytes));
+
+	std::set<std::string> const expected{"https://origin.example/"};
+	std::set<std::string> const got = h.url_seeds();
+	TEST_CHECK(got == expected);
+	if (got != expected) ns_print_seeds(got);
+}
+
+TORRENT_TEST(ns_web_seeds_duplicate_schemes_collapse)
+{
+	// "https", "HTTPS", "https://" and "https:" all normalize to the same
+	// scheme, so they must not multiply the seeds
+	auto const bytes = ns_make_torrent("dup"
+		, {{"origin.example/a/file.bin", ns_blob('m', 100)}}
+		, {"https", "HTTPS", "https://", "https:"}, {});
+
+	session ses(settings());
+	torrent_handle const h = ns_add(ses, ns_parse(bytes));
+
+	std::set<std::string> const expected{"https://origin.example/"};
+	std::set<std::string> const got = h.url_seeds();
+	TEST_CHECK(got == expected);
+	if (got != expected) ns_print_seeds(got);
+}
+
+TORRENT_TEST(ns_web_seeds_absent_for_plain_torrents)
+{
+	// the extension must be a complete no-op for ordinary torrents
+	auto const bytes = ns_make_plain_torrent("plain2"
+		, {{"origin.example/a/file.bin", ns_blob('p', 5000)}});
+
+	session ses(settings());
+	torrent_handle const h = ns_add(ses, ns_parse(bytes));
+
+	TEST_CHECK(h.url_seeds().empty());
+}
+
+TORRENT_TEST(ns_web_seeds_absent_for_v1_torrents)
+{
+	// a v1-only torrent has no file tree, hence no origin URLs: the keys must
+	// be ignored rather than turned into seeds from sanitized paths
+	auto const bytes = ns_make_v1_torrent("v1only", ns_blob('n', 400));
+
+	session ses(settings());
+	torrent_handle const h = ns_add(ses, ns_parse(bytes));
+
+	TEST_CHECK(h.url_seeds().empty());
+}
+
+TORRENT_TEST(ns_web_seeds_respect_existing_ones)
+{
+	// seeds the user added stay, and they are not treated as duplicates of
+	// the injected ones
+	auto const bytes = ns_make_torrent("existing"
+		, {{"origin.example/a/file.bin", ns_blob('q', 100)}}, {"https"}, {});
+
+	session ses(settings());
+	torrent_handle const h = ns_add(ses, ns_parse(bytes));
+	h.add_url_seed("http://user.example/files/");
+
+	std::set<std::string> const expected{
+		"https://origin.example/",
+		"http://user.example/files/",
+	};
+	std::set<std::string> const got = h.url_seeds();
+	TEST_CHECK(got == expected);
+	if (got != expected) ns_print_seeds(got);
+}
+
+TORRENT_TEST(ns_web_seeds_are_deterministic)
+{
+	// the injection is derived purely from the torrent's own metadata, so
+	// adding the same metainfo twice must produce exactly the same set
+	auto const bytes = ns_make_torrent("repeat"
+		, {{"origin.example/a/file.bin", ns_blob('r', 100)}}, {"https"}, {});
+
+	session ses(settings());
+	torrent_handle const h1 = ns_add(ses, ns_parse(bytes));
+	torrent_handle const h2 = ns_add(ses, ns_parse(bytes));
+
+	TEST_CHECK(h1.url_seeds() == h2.url_seeds());
+	TEST_EQUAL(int(h1.url_seeds().size()), 1);
+}
+
+TORRENT_TEST(ns_web_seeds_skip_paths_without_host)
+{
+	// a path with a single component has no host to seed from; it is skipped
+	// while the sibling that does have one still produces its seed
+	auto const bytes = ns_make_torrent("mix"
+		, {{"data.bin", ns_blob('s', 100)}
+			, {"origin.example/a/file.bin", ns_blob('t', 120)}}
+		, {"https"}, {});
+
+	session ses(settings());
+	torrent_handle const h = ns_add(ses, ns_parse(bytes));
+
+	std::set<std::string> const expected{"https://origin.example/"};
+	std::set<std::string> const got = h.url_seeds();
+	TEST_CHECK(got == expected);
+	if (got != expected) ns_print_seeds(got);
+}
+
+// ---------------------------------------------------------------------------
+// settings_pack::ns_source_filter
+// ---------------------------------------------------------------------------
+
+TORRENT_TEST(ns_source_filter_default_keeps_both)
+{
+	// 0 is the default: origin and mirrors both end up in the seed list
+	auto const bytes = ns_make_torrent("filter0"
+		, {{"origin.example/a/file.bin", ns_blob('x', 100)}}
+		, {"https"}, {{"origin.example", {"http://mirror.example/"}}});
+
+	session ses(ns_settings(0));
+	torrent_handle const h = ns_add(ses, ns_parse(bytes));
+
+	std::set<std::string> const expected{
+		"https://origin.example/",
+		"http://mirror.example/",
+	};
+	std::set<std::string> const got = h.url_seeds();
+	TEST_CHECK(got == expected);
+	if (got != expected) ns_print_seeds(got);
+}
+
+TORRENT_TEST(ns_source_filter_mirrors_only)
+{
+	// 1 drops the origin host and keeps only the mirror prefixes: this is the
+	// "always go through the CDN" mode a launcher uses when it wants to
+	// measure or enforce one delivery path
+	auto const bytes = ns_make_torrent("filter1"
+		, {{"origin.example/a/file.bin", ns_blob('y', 100)}}
+		, {"https"}, {{"origin.example", {"http://mirror.example/"}}});
+
+	session ses(ns_settings(1));
+	torrent_handle const h = ns_add(ses, ns_parse(bytes));
+
+	std::set<std::string> const expected{"http://mirror.example/"};
+	std::set<std::string> const got = h.url_seeds();
+	TEST_CHECK(got == expected);
+	if (got != expected) ns_print_seeds(got);
+}
+
+TORRENT_TEST(ns_source_filter_origin_only)
+{
+	// 2 drops the mirrors and keeps only the origin hosts
+	auto const bytes = ns_make_torrent("filter2"
+		, {{"origin.example/a/file.bin", ns_blob('z', 100)}}
+		, {"https"}, {{"origin.example", {"http://mirror.example/"}}});
+
+	session ses(ns_settings(2));
+	torrent_handle const h = ns_add(ses, ns_parse(bytes));
+
+	std::set<std::string> const expected{"https://origin.example/"};
+	std::set<std::string> const got = h.url_seeds();
+	TEST_CHECK(got == expected);
+	if (got != expected) ns_print_seeds(got);
+}
+
+TORRENT_TEST(ns_source_filter_mirrors_only_without_mirrors)
+{
+	// a torrent with no ns-mirrors entry has no fallback when mirrors are the
+	// only allowed source: it must end up with no seeds at all rather than
+	// silently falling back to the origin it was told to avoid
+	auto const bytes = ns_make_torrent("filter1none"
+		, {{"origin.example/a/file.bin", ns_blob('A', 100)}}, {"https"}, {});
+
+	session ses(ns_settings(1));
+	torrent_handle const h = ns_add(ses, ns_parse(bytes));
+
+	TEST_CHECK(h.url_seeds().empty());
+}
+
+// ---------------------------------------------------------------------------
+// ns_paths / have_files: the per-file invariant the injection relies on
+// ---------------------------------------------------------------------------
+
+TORRENT_TEST(ns_file_paths_align_with_file_storage)
+{
+	// ns_file_paths() is dense (one entry per real file) while file_storage
+	// interleaves synthesised pad files. This is the invariant that pairs a
+	// raw path with a file index.
+	auto const bytes = ns_make_torrent("align"
+		, {{"origin.example/a/one.bin", ns_blob('u', 100)}
+			, {"origin.example/a/two.bin", ns_blob('v', 70 * 1024)}
+			, {"origin.example/a/three.bin", ns_blob('w', 100)}}
+		, {"https"}, {});
+
+	auto const ti = ns_parse(bytes);
+	if (!ti)
+	{
+		return;
+	}
+
+	file_storage const& fs = ti->layout();
+
+	int real = 0;
+	for (file_index_t const i : fs.file_range())
+		if (!fs.pad_file_at(i)) ++real;
+
+	// the middle file is larger than one piece and not piece aligned, so
+	// canonicalisation must have inserted at least one pad file
+	TEST_CHECK(fs.num_files() > real);
+	TEST_EQUAL(int(ti->ns_file_paths().size()), real);
+
+	session ses(settings());
+	torrent_handle const h = ns_add(ses, ti);
+	// all three files live on the same host, so there is exactly one seed
+	TEST_EQUAL(int(h.url_seeds().size()), 1);
+}
