@@ -10666,6 +10666,14 @@ namespace {
 			}
 		}
 
+		// Nodestone: which of the two delivery paths this torrent may use.
+		// A launcher that has decided to prefer (or to benchmark) one of them
+		// can drop the other entirely here, rather than relying on DNS or
+		// firewall tricks to keep the other one unreachable.
+		int const source_filter = settings().get_int(settings_pack::ns_source_filter);
+		bool const want_origin = source_filter != 1;
+		bool const want_mirrors = source_filter != 2;
+
 		int num_added = 0;
 
 		// registers (or finds) one web seed and restricts it to `file`.
@@ -10712,11 +10720,13 @@ namespace {
 			// the origin server, once per configured scheme. Web seed URLs
 			// are deduplicated on their full URL, so a torrent with several
 			// http/https schemes yields one seed per scheme.
-			for (auto const& scheme : schemes)
-				attach(scheme + "://" + host + "/", i, subpath);
+			if (want_origin)
+				for (auto const& scheme : schemes)
+					attach(scheme + "://" + host + "/", i, subpath);
 
 			// and the mirrors for this host, if any. These are purely for
 			// acceleration; the origin above stays in the list.
+			if (!want_mirrors) continue;
 			auto const mirrors = mirror_prefixes.find(host);
 			if (mirrors == mirror_prefixes.end()) continue;
 			for (auto const& prefix : mirrors->second)

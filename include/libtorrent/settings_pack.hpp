@@ -2197,6 +2197,16 @@ namespace aux {
 			// to 0 to disable WebTorrent offers.
 			max_webtorrent_offers,
 
+			// Nodestone (NCP) extension: which of a torrent's HTTP sources
+			// may be used as web seeds. A Nodestone torrent maps every file
+			// to its origin URL and, via ``ns-mirrors``, to one or more
+			// mirror prefixes serving the same bytes. This selects a subset
+			// of those sources, which is what a launcher needs when it wants
+			// to prefer (or benchmark) one delivery path.
+			// 0 = both origin and mirrors (the default), 1 = mirrors only,
+			// 2 = origin only.
+			ns_source_filter,
+
 			max_int_setting_internal
 		};
 
