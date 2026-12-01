@@ -260,7 +260,16 @@ namespace {
 	torrent_handle ns_add(session& ses, std::shared_ptr<torrent_info const> const& ti)
 	{
 		add_torrent_params p;
+#if TORRENT_ABI_VERSION < 4
+		// Before ABI 4 add_torrent_params::ti is a non-const shared_ptr. The
+		// torrent_info handed over here is only ever read: add_torrent() takes
+		// it by shared ownership and never mutates it, and the tests that call
+		// this only inspect the resulting handle. Dropping const is therefore
+		// safe, and it is the only way to keep one signature for both ABIs.
+		p.ti = std::const_pointer_cast<torrent_info>(ti);
+#else
 		p.ti = ti;
+#endif
 		p.save_path = ".";
 		p.flags &= ~torrent_flags::auto_managed;
 		p.flags |= torrent_flags::paused;

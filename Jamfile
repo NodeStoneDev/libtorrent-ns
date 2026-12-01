@@ -1005,6 +1005,17 @@ local usage-requirements =
 	<define>BOOST_ASIO_ENABLE_CANCELIO
 # make sure asio uses std::chrono
 	<define>BOOST_ASIO_HAS_STD_CHRONO
+# mingw-w64 defines _POSIX_THREADS in <pthread.h> rather than as a
+# predefined macro, and Boost.Asio turns it into BOOST_ASIO_HAS_PTHREADS,
+# which aliases detail::thread to posix_thread instead of win_thread. The
+# macro only exists after <pthread.h> has been included, so the alias would
+# otherwise depend on include order within each translation unit; libtorrent
+# has translation units of both kinds, both backends get instantiated in one
+# library, and a thread created through one and joined through the other
+# corrupts the heap and crashes at thread exit. Pin the choice here so it
+# cannot depend on include order. This is a usage requirement because Asio
+# types appear in libtorrent's public headers.
+	<toolset>gcc,<target-os>windows:<define>BOOST_ASIO_HAS_PTHREADS=1
 	<define>BOOST_ASIO_NO_DEPRECATED
 	<define>BOOST_SYSTEM_USE_UTF8
 	# C++17 removed std::unary_function which is used by boost/container_hash/hash.hpp

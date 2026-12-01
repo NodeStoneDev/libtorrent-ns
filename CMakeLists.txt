@@ -659,6 +659,28 @@ if (WIN32)
 			WIN32_LEAN_AND_MEAN # prevent winsock1 to be included
 	)
 
+	if (MINGW)
+		# mingw-w64 defines _POSIX_THREADS in <pthread.h> rather than as a
+		# predefined macro, and Boost.Asio turns _POSIX_THREADS into
+		# BOOST_ASIO_HAS_PTHREADS, which aliases detail::thread to posix_thread
+		# instead of win_thread. Because the macro only exists after <pthread.h>
+		# has been included, the alias depends on include order within each
+		# translation unit, and libtorrent has translation units of both kinds.
+		# The two backends are distinct types with different inline definitions
+		# but identical size, so both end up instantiated in one library and the
+		# linker has nothing to complain about. A thread created through one and
+		# joined through the other then has its state read and freed by code that
+		# does not understand it, which corrupts the heap and crashes in
+		# _endthreadex at thread exit (0xC0000005).
+		#
+		# Pinning the backend on the command line makes the choice independent
+		# of include order. It is PUBLIC because Asio types appear in
+		# libtorrent's public headers, so anything compiling against them has to
+		# agree on the same one.
+		target_compile_definitions(torrent-rasterbar
+			PUBLIC BOOST_ASIO_HAS_PTHREADS=1)
+	endif()
+
 	if (MSVC)
 		target_compile_definitions(torrent-rasterbar
 			PUBLIC
