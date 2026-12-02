@@ -589,7 +589,21 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 #if defined TORRENT_WINDOWS && defined TORRENT_USE_OPENSSL && !defined TORRENT_WINRT
 		// TODO: come up with some abstraction to do this for gnutls as well
 		// load certificates from the windows system certificate store
-		X509_STORE* store = X509_STORE_new();
+		SSL_CTX* ssl_ctx = m_ssl_ctx.native_handle();
+
+		// Import into the store the context already has, rather than building a
+		// private one and installing it over the top. SSL_CTX_set_cert_store()
+		// takes ownership and *replaces* whatever store is there, which by now
+		// is the one set_default_verify_paths() just filled. Building a new
+		// store, importing nothing, and installing it therefore discards every
+		// trust anchor the default paths found, and all TLS verification fails
+		// afterwards. That is not hypothetical: CertOpenSystemStoreA() returns
+		// NULL (GetLastError() == 5, access denied) for a non-interactive or
+		// restricted account, so the import silently yields zero certificates
+		// on exactly the machines least able to diagnose it.
+		X509_STORE* store = SSL_CTX_get_cert_store(ssl_ctx);
+		bool const own_store = store == nullptr;
+		if (own_store) store = X509_STORE_new();
 		if (store)
 		{
 			HCERTSTORE system_store = CertOpenSystemStoreA(0, "ROOT");
@@ -611,8 +625,7 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 			}
 		}
 
-		SSL_CTX* ssl_ctx = m_ssl_ctx.native_handle();
-		SSL_CTX_set_cert_store(ssl_ctx, store);
+		if (own_store && store) SSL_CTX_set_cert_store(ssl_ctx, store);
 #endif
 
 		// --- Nodestone: explicit CA bundle for HTTPS web seeds ---
