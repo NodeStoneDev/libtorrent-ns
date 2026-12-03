@@ -6918,6 +6918,19 @@ namespace {
 			&& (ps.type == settings_pack::http || ps.type == settings_pack::http_pw
 				|| ps.type == settings_pack::socks5 || ps.type == settings_pack::socks5_pw);
 	}
+
+	// the session's proxy settings, minus the proxy for a web seed whose host
+	// the operator exempted in settings_pack::ns_no_proxy. A Nodestone torrent
+	// draws from several hosts at once (its origin plus every mirror), so the
+	// exemption has to be decided per web seed rather than per session. This
+	// returns by value: the session's own settings must never be touched.
+	aux::proxy_settings web_seed_proxy(aux::session_settings const& sett
+		, std::string const& url)
+	{
+		aux::proxy_settings ps(sett);
+		aux::ns_apply_no_proxy(ps, sett.get_str(settings_pack::ns_no_proxy), url);
+		return ps;
+	}
 	}
 
 	void torrent::connect_to_url_seed(std::list<web_seed_t>::iterator web)
@@ -7050,7 +7063,10 @@ namespace {
 			return;
 		}
 
-		aux::proxy_settings const& ps = m_ses.proxy();
+		// Nodestone (NCP): read the proxy through the per-web-seed filter, so a
+		// host the operator exempted in settings_pack::ns_no_proxy is resolved
+		// and dialled directly while the rest of the session keeps the proxy.
+		aux::proxy_settings const ps = web_seed_proxy(m_ses.settings(), web->url);
 		if ((ps.type == settings_pack::http
 			|| ps.type == settings_pack::http_pw)
 			&& ps.proxy_peer_connections)
@@ -7164,7 +7180,7 @@ namespace {
 			return;
 		}
 
-		if (web_seed_hostname_via_proxy(m_ses.proxy(), hostname))
+		if (web_seed_hostname_via_proxy(web_seed_proxy(m_ses.settings(), web->url), hostname))
 		{
 			// let the proxy resolve the web seed's hostname itself, instead
 			// of leaking it to the local resolver. connect_web_seed() forces
@@ -7321,7 +7337,7 @@ namespace {
 		}
 #endif
 		aux::socket_type s = instantiate_connection(m_ses.get_context()
-			, m_ses.proxy(), userdata, nullptr, true, false);
+			, web_seed_proxy(m_ses.settings(), web->url), userdata, nullptr, true, false);
 
 		if (auto* inner = std::get_if<http_stream>(&s))
 		{
@@ -7387,11 +7403,16 @@ namespace {
 
 		bool const is_ip = aux::is_ip_address(hostname);
 		if (is_ip) a.address(make_address(hostname, ec));
-		bool const proxy_hostnames = settings().get_bool(settings_pack::proxy_hostnames)
-			&& !is_ip;
+		// Nodestone (NCP): follow the same per-web-seed proxy decision made
+		// above, so an exempt seed neither asks the proxy to resolve its
+		// hostname nor gets that hostname put in a CONNECT it will not send.
+		aux::proxy_settings const ws_proxy = web_seed_proxy(m_ses.settings(), web->url);
+		bool const proxy_hostnames = ws_proxy.type != settings_pack::none
+			&& ws_proxy.proxy_hostnames && !is_ip;
+		bool const proxy_send_host_in_connect = ws_proxy.type != settings_pack::none
+			&& ws_proxy.send_host_in_connect;
 
-		if (!is_ip
-			&& (proxy_hostnames || settings().get_bool(settings_pack::proxy_send_host_in_connect)))
+		if (!is_ip && (proxy_hostnames || proxy_send_host_in_connect))
 		{
 			if (auto* inner1 = std::get_if<http_stream>(&s))
 			{

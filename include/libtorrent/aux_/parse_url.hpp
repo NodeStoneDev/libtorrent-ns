@@ -51,6 +51,33 @@ namespace libtorrent::aux {
 	// false if either URL fails to parse. Used to decide whether credentials
 	// may be forwarded across an HTTP redirect.
 	TORRENT_EXTRA_EXPORT bool same_origin(std::string const& a, std::string const& b);
+
+	struct proxy_settings;
+
+	// Nodestone (NCP) extension: whether a ``no_proxy``-style list excludes
+	// ``host:port``.
+	//
+	// The list is comma separated and case-insensitive, ``*`` bypasses
+	// everything, an entry may carry a port (which then only covers that
+	// port), and a leading dot or ``*.`` is accepted. A bare ``example.com``
+	// also covers every subdomain, matched on a dot boundary, so it cannot
+	// cover ``ample.com``.
+	TORRENT_EXTRA_EXPORT bool ns_no_proxy_matches(string_view list, string_view host, int port);
+
+	// Nodestone (NCP) extension: the same test, for a whole URL. An http URL
+	// with no explicit port is port 80, an https one 443. A URL that does not
+	// parse never matches, i.e. it keeps whatever proxy is configured.
+	TORRENT_EXTRA_EXPORT bool ns_no_proxy_matches_url(string_view list, string_view url);
+
+	// Nodestone (NCP) extension: turn the proxy off in ``ps`` when the web
+	// seed ``url`` is listed in ``no_proxy``.
+	//
+	// A proxy is a session-wide setting in libtorrent, but a Nodestone torrent
+	// carries one HTTP source per host (its origin plus every ``ns-mirrors``
+	// prefix), and one session holds torrents with different origins. So an
+	// exclusion has to be applied per web seed, wherever its connection is
+	// set up, rather than by clearing the setting.
+	TORRENT_EXTRA_EXPORT void ns_apply_no_proxy(proxy_settings& ps, string_view no_proxy, string_view url);
 }
 
 #endif

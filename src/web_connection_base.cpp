@@ -33,6 +33,7 @@ namespace libtorrent::aux {
 		, m_ssl(false)
 		, m_external_auth(web.auth)
 		, m_extra_headers(web.extra_headers)
+		, m_proxy(pack.sett ? aux::proxy_settings(*pack.sett) : aux::proxy_settings())
 		, m_parser(aux::http_parser::dont_parse_chunks)
 		, m_body_start(0)
 	{
@@ -76,6 +77,14 @@ namespace libtorrent::aux {
 
 		m_server_string = m_host;
 		aux::verify_encoding(m_server_string);
+
+		// Nodestone (NCP): the session has one proxy, but this torrent may
+		// carry sources from several hosts and the operator may have exempted
+		// some of them in settings_pack::ns_no_proxy. Deciding it here, from
+		// this seed's own URL, keeps the exemption to that host instead of
+		// turning the proxy off for the whole session.
+		aux::ns_apply_no_proxy(m_proxy
+			, m_settings.get_str(settings_pack::ns_no_proxy), web.url);
 	}
 
 	int web_connection_base::timeout() const
@@ -110,8 +119,17 @@ namespace libtorrent::aux {
 		m_recv_buffer.reset(t->block_size() + 1024);
 	}
 
-	void web_connection_base::add_headers(std::string& request
-		, aux::session_settings const& sett, bool const using_proxy) const
+	bool web_connection_base::using_http_proxy() const
+	{
+		// A Nodestone (NCP) web seed is always http:// or https://. Only the
+		// plaintext form can be proxied without CONNECT: the TLS form tunnels,
+		// so its request still carries the origin-form URI and must not claim
+		// to be addressed at the proxy.
+		return (m_proxy.type == settings_pack::http
+			|| m_proxy.type == settings_pack::http_pw) && !m_ssl;
+	}
+
+	void web_connection_base::add_headers(std::string& request, bool const using_proxy) const
 	{
 		request += "Host: ";
 		request += format_host_header(m_host, m_port, m_ssl ? 443 : 80);
@@ -131,11 +149,14 @@ namespace libtorrent::aux {
 			request += "\r\nAuthorization: Basic ";
 			request += m_basic_auth;
 		}
-		if (sett.get_int(settings_pack::proxy_type) == settings_pack::http_pw)
+		// the proxy's credentials go to the proxy only. This is read from
+		// m_proxy, not from the session settings, so that a web seed exempted
+		// by settings_pack::ns_no_proxy never writes them into a request sent
+		// to the origin.
+		if (using_proxy && m_proxy.type == settings_pack::http_pw)
 		{
 			request += "\r\nProxy-Authorization: Basic ";
-			request += base64encode(sett.get_str(settings_pack::proxy_username)
-				+ ":" + sett.get_str(settings_pack::proxy_password));
+			request += base64encode(m_proxy.username + ":" + m_proxy.password);
 		}
 		for (auto const& h : m_extra_headers)
 		{

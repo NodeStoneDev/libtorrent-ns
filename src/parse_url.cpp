@@ -11,6 +11,8 @@ see LICENSE file.
 #include <algorithm>
 
 #include "libtorrent/aux_/parse_url.hpp"
+#include "libtorrent/aux_/proxy_settings.hpp"
+#include "libtorrent/aux_/escape_string.hpp"
 #include "libtorrent/aux_/string_util.hpp"
 #include "libtorrent/string_view.hpp"
 
@@ -240,9 +242,125 @@ exit:
 			&& std::get<2>(oa) == std::get<2>(ob);
 	}
 
-	bool is_valid_tracker_url(string_view const url)
+	// Nodestone (NCP) extension. See aux::ns_no_proxy_matches() in
+	// parse_url.hpp for the contract.
+	namespace {
+
+		// lowercases into a fresh string; the list and the host both arrive in
+		// whatever case the operator typed.
+		std::string ns_lower(string_view const s)
+		{
+			std::string out;
+			out.reserve(s.size());
+			for (char const c : s)
+				out.push_back(aux::to_lower(c));
+			return out;
+		}
+
+		// splits "host[:port]" on the *last* colon, so that a bracketed IPv6
+		// literal keeps its address intact. Returns false for a port that is
+		// not a number in range, which makes the caller treat the entry as
+		// unusable rather than as a match.
+		bool ns_split_host_port(std::string const& entry, std::string& host, int& port)
+		{
+			host = entry;
+			port = 0;
+			auto const colon = entry.rfind(':');
+			if (colon == std::string::npos) return true;
+			if (colon == 0) return false;
+
+			int value = 0;
+			for (std::size_t i = colon + 1; i < entry.size(); ++i)
+			{
+				char const c = entry[i];
+				if (c < '0' || c > '9') return false;
+				value = value * 10 + (c - '0');
+				if (value > 65535) return false;
+			}
+			if (colon + 1 == entry.size()) return false;
+
+			host = entry.substr(0, colon);
+			port = value;
+			return true;
+		}
+
+	} // anonymous namespace
+
+	bool ns_no_proxy_matches(string_view const list, string_view const host, int const port)
 	{
-		if (url.empty())
+		if (list.empty()) return false;
+
+		std::string const target = ns_lower(host);
+		string_view rest = list;
+		while (!rest.empty())
+		{
+			string_view token;
+			std::tie(token, rest) = split_string(rest, ',');
+
+			std::string entry = ns_lower(trim(token));
+			if (entry.empty()) continue;
+			if (entry == "*") return true;
+
+			// "*.example.com" and ".example.com" are the same statement as
+			// "example.com": this entry and everything below it.
+			if (entry.size() > 1 && entry[0] == '*' && entry[1] == '.') entry.erase(0, 1);
+			if (!entry.empty() && entry[0] == '.') entry.erase(0, 1);
+			if (entry.empty()) continue;
+
+			std::string entry_host;
+			int entry_port = 0;
+			if (!ns_split_host_port(entry, entry_host, entry_port)) continue;
+
+			// An entry with a port only covers that port. One without covers
+			// every port, which is the only reading that makes a bare
+			// "no_proxy=host" useful.
+			if (entry_port != 0 && entry_port != port) continue;
+
+			if (target == entry_host) return true;
+			// a subdomain is matched on a dot boundary, so "ample.com" cannot
+			// cover "example.com"
+			if (target.size() > entry_host.size()
+				&& target[target.size() - entry_host.size() - 1] == '.'
+				&& target.compare(target.size() - entry_host.size(), entry_host.size(), entry_host) == 0)
+				return true;
+		}
+		return false;
+	}
+
+	bool ns_no_proxy_matches_url(string_view const list, string_view const url)
+	{
+		if (list.empty()) return false;
+
+		error_code ec;
+		std::string protocol;
+		std::string host;
+		int port = -1;
+		std::tie(protocol, std::ignore, host, port, std::ignore) = parse_url_components(url, ec);
+		if (ec || host.empty()) return false;
+
+		if (port == -1) port = string_equal_no_case(protocol, "https") ? 443 : 80;
+		return ns_no_proxy_matches(list, host, port);
+	}
+
+	void ns_apply_no_proxy(proxy_settings& ps, string_view const no_proxy, string_view const url)
+	{
+		// An exempt web seed gets a plain socket, so the proxy type has to go
+		// to none; leaving it would make instantiate_connection() build a
+		// proxy stream this seed must not use. The credentials and port are
+		// cleared with it because they are meaningless without a type, and
+		// nothing downstream may read them out of an exempt setting.
+		if (ps.type == settings_pack::none) return;
+		if (!ns_no_proxy_matches_url(no_proxy, url)) return;
+
+		ps.type = settings_pack::none;
+		ps.hostname.clear();
+		ps.username.clear();
+		ps.password.clear();
+		ps.port = 0;
+	}
+
+	bool is_valid_tracker_url(string_view const url)
+	{		if (url.empty())
 		{
 			return false;
 		}

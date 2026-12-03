@@ -402,6 +402,30 @@ namespace aux {
 			// traversal for WebRTC. It must have the format ``hostname:port``.
 			webtorrent_stun_server,
 
+			// Nodestone (NCP) extension: hosts that must be reached directly
+			// even when a proxy is configured, in the ``no_proxy`` syntax
+			// curl and the NodeStone SDK use.
+			//
+			// This exists because a proxy is a session-wide setting in
+			// libtorrent, while a Nodestone torrent carries one HTTP source
+			// per host: its origin plus every ``ns-mirrors`` prefix, and a
+			// session may hold torrents from different origins at once. An
+			// operator who wrote ``no_proxy=intranet.example`` means that one
+			// host, not the whole session. Web seeds whose host matches this
+			// list therefore bypass the proxy, while every other source keeps
+			// honouring the session-wide proxy settings.
+			//
+			// The list is comma separated and case-insensitive. ``*`` bypasses
+			// everything. An entry may carry a port (``host:8080``), which then
+			// only covers that port. A leading dot or ``*.`` is accepted and
+			// means "this domain and every subdomain"; plain ``example.com``
+			// means the same thing, matched on a dot boundary so that
+			// ``ample.com`` cannot cover ``example.com``.
+			//
+			// Empty (the default) means "proxy every web seed", i.e. nothing
+			// changes from stock libtorrent.
+			ns_no_proxy,
+
 			max_string_setting_internal
 		};
 

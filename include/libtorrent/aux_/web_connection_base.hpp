@@ -17,6 +17,7 @@ see LICENSE file.
 
 #include "libtorrent/aux_/peer_connection.hpp"
 #include "libtorrent/aux_/torrent.hpp"
+#include "libtorrent/aux_/proxy_settings.hpp"
 #include "libtorrent/peer_request.hpp"
 #include "libtorrent/config.hpp"
 #include "libtorrent/aux_/http_parser.hpp"
@@ -79,8 +80,12 @@ namespace libtorrent::aux {
 
 	protected:
 
-		virtual void add_headers(std::string& request
-			, aux::session_settings const& sett, bool using_proxy) const;
+		virtual void add_headers(std::string& request, bool using_proxy) const;
+
+		// true when this connection's requests are addressed to an HTTP proxy
+		// rather than to the origin. A TLS connection is never proxied in plain
+		// HTTP form; it tunnels with CONNECT and keeps the origin-form URI.
+		bool using_http_proxy() const;
 
 		// the first request will contain a little bit more data
 		// than subsequent ones, things that aren't critical are left
@@ -100,6 +105,17 @@ namespace libtorrent::aux {
 
 		std::string m_external_auth;
 		web_seed_entry::headers_t m_extra_headers;
+
+		// Nodestone (NCP) extension: the proxy this particular web seed uses.
+		// A session has one proxy, but a Nodestone torrent carries one HTTP
+		// source per host — its origin plus every mirror — so
+		// settings_pack::ns_no_proxy can exempt some of them. The decision is
+		// made once, at construction, and everything downstream reads it from
+		// here: the request line, the Proxy-Authorization header, and the
+		// redirects the server sends. Re-deriving it from the session settings
+		// instead would let an exempted web seed send an absolute-form request
+		// URI, and its proxy credentials, to the origin.
+		aux::proxy_settings m_proxy;
 
 		aux::http_parser m_parser;
 

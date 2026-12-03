@@ -474,9 +474,7 @@ void web_peer_connection::write_request(peer_request const& r)
 
 	bool const single_file_request = t->torrent_file().num_files() == 1
 		&& m_web->ns_paths.empty();
-	int const proxy_type = m_settings.get_int(settings_pack::proxy_type);
-	bool const using_proxy = (proxy_type == settings_pack::http
-		|| proxy_type == settings_pack::http_pw) && !m_ssl;
+	bool const using_proxy = using_http_proxy();
 
 	// the number of pad files that have been "requested". In case we _only_
 	// request padfiles, we can't rely on handling them in the on_receive()
@@ -499,7 +497,7 @@ void web_peer_connection::write_request(peer_request const& r)
 		// assumed to be encoded in the torrent file
 		request += using_proxy ? m_url : m_path;
 		request += " HTTP/1.1\r\n";
-		add_headers(request, m_settings, using_proxy);
+		add_headers(request, using_proxy);
 		request += "\r\nRange: bytes=";
 		request += to_string(file_req.start).data();
 		request += "-";
@@ -577,7 +575,7 @@ void web_peer_connection::write_request(peer_request const& r)
 				request += escape_file_path(info.layout(), f.file_index);
 			}
 			request += " HTTP/1.1\r\n";
-			add_headers(request, m_settings, using_proxy);
+			add_headers(request, using_proxy);
 			request += "\r\nRange: bytes=";
 			request += to_string(f.offset).data();
 			request += "-";

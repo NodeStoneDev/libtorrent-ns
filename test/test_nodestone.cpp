@@ -21,6 +21,8 @@ see LICENSE file.
 // Keep them in sync with NodeStoneSDK/docs/libtorrent-patch.md.
 
 #include "libtorrent/add_torrent_params.hpp"
+#include "libtorrent/aux_/parse_url.hpp"
+#include "libtorrent/aux_/proxy_settings.hpp"
 #include "libtorrent/bencode.hpp"
 #include "libtorrent/create_torrent.hpp"
 #include "libtorrent/entry.hpp"
@@ -47,6 +49,9 @@ see LICENSE file.
 #include <vector>
 
 using namespace lt;
+using lt::aux::ns_apply_no_proxy;
+using lt::aux::ns_no_proxy_matches;
+using lt::aux::ns_no_proxy_matches_url;
 
 namespace {
 
@@ -776,4 +781,145 @@ TORRENT_TEST(ns_file_paths_align_with_file_storage)
 	torrent_handle const h = ns_add(ses, ti);
 	// all three files live on the same host, so there is exactly one seed
 	TEST_EQUAL(int(h.url_seeds().size()), 1);
+}
+
+// ---------------------------------------------------------------------------
+// ns_no_proxy: the per-web-seed exemption from the session-wide proxy
+// ---------------------------------------------------------------------------
+
+TORRENT_TEST(ns_no_proxy_empty_list_exempts_nothing)
+{
+	// An empty setting is the default: every host goes through the proxy,
+	// exactly as it did before the setting existed.
+	TEST_CHECK(!ns_no_proxy_matches("", "example.com", 80));
+	TEST_CHECK(!ns_no_proxy_matches_url("", "http://example.com/x"));
+}
+
+TORRENT_TEST(ns_no_proxy_wildcard_exempts_everything)
+{
+	// "*" is curl's spelling of "never use a proxy", and it is what a user
+	// writes to defeat a proxy inherited from the environment.
+	TEST_CHECK(ns_no_proxy_matches("*", "example.com", 443));
+	TEST_CHECK(ns_no_proxy_matches(" * ", "127.0.0.1", 8080));
+	TEST_CHECK(ns_no_proxy_matches_url("*", "https://anything.invalid/path"));
+}
+
+TORRENT_TEST(ns_no_proxy_bare_host_covers_subdomains_but_not_lookalikes)
+{
+	// This is the case that matters for a CDN: one entry has to cover the
+	// whole zone, while a domain that merely ends with the same letters must
+	// not be exempted.
+	TEST_CHECK(ns_no_proxy_matches("example.com", "example.com", 80));
+	TEST_CHECK(ns_no_proxy_matches("example.com", "a.example.com", 80));
+	TEST_CHECK(ns_no_proxy_matches("example.com", "a.b.example.com", 80));
+
+	TEST_CHECK(!ns_no_proxy_matches("example.com", "notexample.com", 80));
+	TEST_CHECK(!ns_no_proxy_matches("example.com", "example.com.evil.net", 80));
+	TEST_CHECK(!ns_no_proxy_matches("example.com", "example.org", 80));
+}
+
+TORRENT_TEST(ns_no_proxy_leading_dot_and_star_dot_are_the_same)
+{
+	// curl accepts ".example.com" and "*.example.com" for the same thing; a
+	// user who copies a no_proxy value between tools should get the same
+	// answer here.
+	for (char const* entry : {".example.com", "*.example.com"})
+	{
+		TEST_CHECK(ns_no_proxy_matches(entry, "example.com", 80));
+		TEST_CHECK(ns_no_proxy_matches(entry, "a.example.com", 80));
+		TEST_CHECK(!ns_no_proxy_matches(entry, "notexample.com", 80));
+	}
+}
+
+TORRENT_TEST(ns_no_proxy_is_case_insensitive)
+{
+	TEST_CHECK(ns_no_proxy_matches("Example.COM", "a.example.com", 80));
+	TEST_CHECK(ns_no_proxy_matches("example.com", "A.EXAMPLE.COM", 80));
+	TEST_CHECK(ns_no_proxy_matches_url("EXAMPLE.com", "http://a.Example.com/x"));
+}
+
+TORRENT_TEST(ns_no_proxy_entries_may_carry_a_port)
+{
+	// A port in the entry narrows the exemption to that port, which is how a
+	// user says "the tool on 8080 is local, the CDN on 443 is not".
+	TEST_CHECK(ns_no_proxy_matches("example.com:8080", "example.com", 8080));
+	TEST_CHECK(!ns_no_proxy_matches("example.com:8080", "example.com", 80));
+	TEST_CHECK(!ns_no_proxy_matches("example.com:8080", "example.com", 443));
+
+	// The same narrowing applies through the URL form.
+	TEST_CHECK(ns_no_proxy_matches_url("example.com:8080", "http://example.com:8080/x"));
+	TEST_CHECK(!ns_no_proxy_matches_url("example.com:8080", "http://example.com/x"));
+}
+
+TORRENT_TEST(ns_no_proxy_multiple_entries_are_comma_separated)
+{
+	char const* list = "a.example.com, b.example.com:81 ,*.c.example.com";
+	TEST_CHECK(ns_no_proxy_matches(list, "a.example.com", 80));
+	TEST_CHECK(ns_no_proxy_matches(list, "host.b.example.com", 81));
+	TEST_CHECK(ns_no_proxy_matches(list, "c.example.com", 443));
+	TEST_CHECK(!ns_no_proxy_matches(list, "b.example.com", 80));
+	TEST_CHECK(!ns_no_proxy_matches(list, "d.example.com", 80));
+}
+
+TORRENT_TEST(ns_no_proxy_url_without_a_port_uses_the_scheme_default)
+{
+	// A web seed URL usually omits the port, so the exemption has to be
+	// checked against the port the connection will actually use.
+	TEST_CHECK(ns_no_proxy_matches_url("example.com:443", "https://example.com/x"));
+	TEST_CHECK(ns_no_proxy_matches_url("example.com:80", "http://example.com/x"));
+	TEST_CHECK(!ns_no_proxy_matches_url("example.com:443", "http://example.com/x"));
+	TEST_CHECK(!ns_no_proxy_matches_url("example.com:80", "https://example.com/x"));
+}
+
+TORRENT_TEST(ns_no_proxy_unparseable_url_keeps_the_proxy)
+{
+	// Failing closed here means a malformed URL is treated like any other URL
+	// rather than silently bypassing the proxy the operator configured.
+	TEST_CHECK(!ns_no_proxy_matches_url("*", "not a url"));
+	TEST_CHECK(!ns_no_proxy_matches_url("example.com", "not a url"));
+}
+
+TORRENT_TEST(ns_apply_no_proxy_clears_the_proxy_when_exempt)
+{
+	aux::proxy_settings ps;
+	ps.type = settings_pack::http_pw;
+	ps.hostname = "proxy.internal";
+	ps.port = 3128;
+	ps.username = "alice";
+	ps.password = "s3cr3t";
+
+	// Exempt: the credentials in particular must not survive, or they would be
+	// offered to the origin on the direct connection.
+	aux::ns_apply_no_proxy(ps, "cdn.example", "https://cdn.example/file.bin");
+	TEST_CHECK(ps.type == settings_pack::none);
+	TEST_CHECK(ps.hostname.empty());
+	TEST_CHECK(ps.port == 0);
+	TEST_CHECK(ps.username.empty());
+	TEST_CHECK(ps.password.empty());
+}
+
+TORRENT_TEST(ns_apply_no_proxy_leaves_a_covered_host_alone)
+{
+	aux::proxy_settings ps;
+	ps.type = settings_pack::http;
+	ps.hostname = "proxy.internal";
+	ps.port = 3128;
+
+	aux::ns_apply_no_proxy(ps, "cdn.example", "https://other.example/file.bin");
+	TEST_CHECK(ps.type == settings_pack::http);
+	TEST_CHECK(ps.hostname == "proxy.internal");
+	TEST_CHECK(ps.port == 3128);
+}
+
+TORRENT_TEST(ns_no_proxy_is_a_string_setting_that_round_trips)
+{
+	// The SDK sets this through settings_pack like any other setting, so it has
+	// to survive being packed and queried; a name collision or a missing
+	// registration would show up here.
+	settings_pack pack;
+	pack.set_str(settings_pack::ns_no_proxy, "a.example, b.example:81");
+	TEST_CHECK(pack.get_str(settings_pack::ns_no_proxy) == "a.example, b.example:81");
+
+	settings_pack const defaults;
+	TEST_CHECK(defaults.get_str(settings_pack::ns_no_proxy).empty());
 }
