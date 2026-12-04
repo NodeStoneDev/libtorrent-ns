@@ -33,7 +33,7 @@ see LICENSE file.
 #include <cctype>
 #include <cstdio> // for snprintf
 #include <cinttypes> // for PRId64 et.al.
-#include <cstdlib> // for std::getenv (Nodestone CA bundle)
+#include <cstdlib> // for std::abort
 #include <functional>
 #include <type_traits>
 #include <numeric> // for accumulate
@@ -628,30 +628,17 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 		if (own_store && store) SSL_CTX_set_cert_store(ssl_ctx, store);
 #endif
 
-		// --- Nodestone: explicit CA bundle for HTTPS web seeds ---
-		// The default verify path compiled into the TLS backend is often wrong
-		// once the binary is moved to another machine or drive (the Windows
-		// OpenSSL/curl builds the NodeStone SDK ships with hard-code a
-		// /mingw64/etc/... path that then resolves against the current drive),
-		// and the Windows certificate-store import below is best effort and can
-		// silently fail. The NodeStone SDK therefore points the session at a
-		// bundle it ships with through one of these environment variables.
-		{
-			static char const* const ca_env[] = {
-				"NODESTONE_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", nullptr};
-			for (int i = 0; ca_env[i] != nullptr; ++i)
-			{
-				char const* const path = std::getenv(ca_env[i]);
-				if (path == nullptr || path[0] == '\0') continue;
-				error_code ca_ec;
-				m_ssl_ctx.load_verify_file(path, ca_ec);
-#ifndef TORRENT_DISABLE_LOGGING
-				if (ca_ec) session_log("SSL load_verify_file(\"%s\") failed: %s", path, ca_ec.message().c_str());
-				else session_log("SSL loaded CA bundle from %s (%s)", path, ca_env[i]);
-#endif
-				if (!ca_ec) break;
-			}
-		}
+		// Nodestone used to read NODESTONE_CA_BUNDLE / CURL_CA_BUNDLE /
+		// SSL_CERT_FILE here and load each in turn, because the default verify
+		// path was believed to be wrong once the binary moved to another drive.
+		// That premise did not survive measurement: the path OpenSSL burns in is
+		// absolute (the relative one belonged to libcurl's CURLINFO_CAINFO), so
+		// set_default_verify_paths() above already yields 121 anchors on this
+		// toolchain, and the Windows ROOT import adds the rest. NodeStoneSDK
+		// stopped shipping, searching and publishing a bundle in 0.3.0, so the
+		// loop only ever fired for a deployment that set one of those variables
+		// by hand -- and SSL_CERT_FILE keeps working without it, because that is
+		// OpenSSL's own variable and set_default_verify_paths() honours it.
 #ifdef __APPLE__
 		m_ssl_ctx.load_verify_file("/etc/ssl/cert.pem", ec);
 #ifndef TORRENT_DISABLE_LOGGING
