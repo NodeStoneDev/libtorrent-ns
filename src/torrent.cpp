@@ -10697,26 +10697,44 @@ namespace {
 
 		int num_added = 0;
 
+		// URLs of the web seeds this function created (as opposed to ones the
+		// caller already supplied). Only those may have their have_files set.
+		std::set<std::string> ns_owned_seeds;
+
 		// registers (or finds) one web seed and restricts it to `file`.
 		auto const attach = [&](std::string const& base, file_index_t const file
 			, std::string const& rel_path)
 		{
+			// A web seed the caller already supplied at this exact URL comes
+			// back from add_web_seed() as-is, and an *empty* have_files has a
+			// special meaning: "this seed has every file" (see
+			// web_peer_connection::on_connected). Marking a single file on it
+			// would silently downgrade it to "has only that file" and every
+			// other file on that mirror would go unrequested.
+			//
+			// The decision therefore has to be "did *this function* create the
+			// seed", not "did this call to attach() create it": the first file
+			// creates the entry and every later file hits the dedupe path, so a
+			// per-call test would leave have_files marking only file #1 and
+			// silently drop the rest to peers. Track the seeds we own by URL.
+			std::size_t const seeds_before = m_web_seeds.size();
 			web_seed_t* web = add_web_seed(base, {}, {}, ephemeral);
 			if (web == nullptr) return;
+			bool const created_now = m_web_seeds.size() != seeds_before;
+			if (created_now) ns_owned_seeds.insert(base);
 
-			if (web->have_files.empty())
+			if (ns_owned_seeds.count(base) != 0)
 			{
-				// a web seed we're adding now only has the files we're
-				// explicitly marking. Starting from "none" means the seed is
-				// not considered interesting until at least one file is
-				// marked, so we must mark this one before returning.
-				web->have_files.resize(fs.num_files(), false);
+				if (web->have_files.empty())
+					web->have_files.resize(fs.num_files(), false);
+				if (!web->have_files.get_bit(file))
+				{
+					web->have_files.set_bit(file);
+					++num_added;
+				}
 			}
-			if (!web->have_files.get_bit(file))
-			{
-				web->have_files.set_bit(file);
-				++num_added;
-			}
+			// the path mapping applies either way: it is what makes the
+			// origin's URL layout reachable through this base URL.
 			web->ns_paths[file] = rel_path;
 		};
 
@@ -12108,6 +12126,20 @@ namespace {
 		}
 	}
 #endif // TORRENT_DISABLE_STREAMING
+
+	std::map<std::string, std::string> torrent::ns_web_seed_masks() const
+	{
+		TORRENT_ASSERT(is_single_thread());
+		std::map<std::string, std::string> ret;
+		for (auto const& s : m_web_seeds)
+		{
+			std::string mask;
+			for (int i = 0; i < s.have_files.size(); ++i)
+				mask.push_back(s.have_files.get_bit(file_index_t{i}) ? '1' : '0');
+			ret[s.url] = mask;
+		}
+		return ret;
+	}
 
 	std::set<std::string> torrent::web_seeds() const
 	{

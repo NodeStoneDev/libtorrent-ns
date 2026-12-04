@@ -779,6 +779,14 @@ namespace libtorrent::aux {
 
 		std::set<std::string> web_seeds() const;
 
+		// Nodestone: the have_files mask of every web seed, keyed by URL, for
+		// tests that need to observe the per-file restriction the NCP
+		// injection applies. An empty string means the seed carries the empty
+		// mask, which *means* "has every file". This is in aux_ and therefore
+		// outside the ABI; it exists because url_seeds() only exposes URLs and
+		// cannot tell a subset seed from a full one.
+		std::map<std::string, std::string> ns_web_seed_masks() const;
+
 		bool free_upload_slots() const
 		{ return m_num_uploads < m_max_uploads; }
 

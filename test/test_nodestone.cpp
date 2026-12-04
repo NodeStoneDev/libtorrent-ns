@@ -35,12 +35,17 @@ see LICENSE file.
 #include "libtorrent/torrent_flags.hpp"
 #include "libtorrent/torrent_handle.hpp"
 #include "libtorrent/torrent_info.hpp"
+#include "libtorrent/aux_/torrent.hpp"
+#include "libtorrent/aux_/session_impl.hpp"
 
 #include "settings.hpp"
 #include "test.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <thread>
 #include <cstdio>
 #include <map>
 #include <memory>
@@ -262,7 +267,8 @@ namespace {
 	// this returns. The torrent is left paused and is not hash-checked, so a
 	// test never opens a socket or touches the disk for content that is not
 	// there.
-	torrent_handle ns_add(session& ses, std::shared_ptr<torrent_info const> const& ti)
+	torrent_handle ns_add(session& ses, std::shared_ptr<torrent_info const> const& ti
+		, std::vector<std::string> const& url_seeds = {})
 	{
 		add_torrent_params p;
 #if TORRENT_ABI_VERSION < 4
@@ -279,7 +285,35 @@ namespace {
 		p.flags &= ~torrent_flags::auto_managed;
 		p.flags |= torrent_flags::paused;
 		p.flags |= torrent_flags::no_verify_files;
+		for (auto const& u : url_seeds) p.url_seeds.push_back(u);
 		return ses.add_torrent(p);
+	}
+
+	// Returns the have_files mask of every web seed the torrent holds, keyed by
+	// URL: "" for the empty mask (which *means* "has every file"), otherwise one
+	// character per file (1 = marked, 0 = not).
+	//
+	// url_seeds() only reports the URLs, so it cannot see the failure this
+	// helper exists for: a seed that is present but marked for a single file.
+	//
+	// aux::torrent is not thread safe: it must only be touched from the session
+	// thread. Reading it straight from the test thread corrupts state and makes
+	// *other* test cases crash at random, so hop onto the session's io_context
+	// and wait for the result.
+	std::map<std::string, std::string> ns_have_files(session& ses, torrent_handle const& h)
+	{
+		auto const t = h.native_handle();
+		if (!t) return {};
+		auto const out = std::make_shared<std::map<std::string, std::string>>();
+		auto const done = std::make_shared<std::atomic<bool>>(false);
+		post(ses.native_handle()->get_context(), [t, out, done] {
+			*out = t->ns_web_seed_masks();
+			*done = true;
+		});
+		for (int i = 0; i < 200 && !*done; ++i)
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		TEST_CHECK(done->load());
+		return *out;
 	}
 
 	void ns_print_seeds(std::set<std::string> const& seeds)
@@ -748,6 +782,68 @@ TORRENT_TEST(ns_source_filter_mirrors_only_without_mirrors)
 // ---------------------------------------------------------------------------
 // ns_paths / have_files: the per-file invariant the injection relies on
 // ---------------------------------------------------------------------------
+
+TORRENT_TEST(ns_web_seeds_cover_every_file)
+{
+	// Regression: the *first* file creates a web seed and every later file hits
+	// add_web_seed()'s dedupe path, so a "was this seed created by this call?"
+	// test leaves have_files marking file #1 only. The seed then looks like a
+	// subset seed, web_peer_connection clears the piece of every unmarked file
+	// (see its on_connected) and the whole download stalls with
+	// "no progress and no connected peers" while the mirror is perfectly fine.
+	//
+	// A two-file torrent is enough: the old code produced "10", the fixed code
+	// produces "11".
+	auto const bytes = ns_make_torrent("coverage"
+		, {{"origin.example/a/one.bin", ns_blob('p', 100)}
+			, {"origin.example/b/two.bin", ns_blob('q', 120)}}
+		, {"https"}, {});
+
+	session ses(settings());
+	torrent_handle const h = ns_add(ses, ns_parse(bytes));
+
+	auto const masks = ns_have_files(ses, h);
+	for (auto const& [url, mask] : masks)
+		std::printf("  %s -> %s\n", url.c_str(), mask.c_str());
+	TEST_EQUAL(int(masks.size()), 1);
+	auto const it = masks.find("https://origin.example/");
+	TEST_CHECK(it != masks.end());
+	if (it != masks.end())
+	{
+		// One character per file_storage entry, pad files included: a pad file
+		// is never a real file, so it is legitimately unmarked. What matters is
+		// that every *real* file is marked -- the old code marked only the
+		// first one.
+		auto const ti = ns_parse(bytes);
+		std::string expected;
+		for (file_index_t const i : ti->layout().file_range())
+			expected.push_back(ti->layout().pad_file_at(i) ? '0' : '1');
+		std::printf("  expected mask: %s\n", expected.c_str());
+		TEST_EQUAL(it->second, expected);
+	}
+}
+
+TORRENT_TEST(ns_web_seeds_preexisting_keeps_all_files)
+{
+	// The complement of ns_web_seeds_cover_every_file: when the caller already
+	// supplied this exact URL, the seed is *theirs* and its empty have_files
+	// must stay empty ("has every file"), not become "11" and not become "10".
+	auto const bytes = ns_make_torrent("preexisting"
+		, {{"origin.example/a/one.bin", ns_blob('r', 100)}
+			, {"origin.example/b/two.bin", ns_blob('s', 120)}}
+		, {"https"}, {});
+
+	session ses(settings());
+	// exactly what a url-list of "https://origin.example/" becomes
+	torrent_handle const h = ns_add(ses, ns_parse(bytes), {"https://origin.example/"});
+	auto const masks = ns_have_files(ses, h);
+	for (auto const& [url, mask] : masks)
+		std::printf("  %s -> %s\n", url.c_str(), mask.c_str());
+	TEST_EQUAL(int(masks.size()), 1);
+	auto const it = masks.find("https://origin.example/");
+	TEST_CHECK(it != masks.end());
+	if (it != masks.end()) TEST_EQUAL(it->second, "");
+}
 
 TORRENT_TEST(ns_file_paths_align_with_file_storage)
 {
