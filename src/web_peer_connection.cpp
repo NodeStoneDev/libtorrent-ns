@@ -300,11 +300,19 @@ void web_peer_connection::disconnect(error_code const& ec
 		return;
 	}
 
-	if (op == operation_t::connect && m_web && !m_web->endpoints.empty())
+	bool attempt_next_endpoint = false;
+	if ((op == operation_t::connect || op == operation_t::ssl_handshake)
+		&& m_web && !m_web->endpoints.empty())
 	{
-		// we failed to connect to this IP. remove it so that the next attempt
-		// uses the next IP in the list.
+		// This endpoint did not work. Drop it so that the next attempt uses
+		// the next one in the list.
 		m_web->endpoints.erase(m_web->endpoints.begin());
+
+		// Another endpoint is still available. Reconnecting right away beats
+		// waiting for urlseed_wait_retry, which a caller cannot tell apart
+		// from a stalled seed. When the list runs out the retry below still
+		// applies, so a dead host keeps its normal backoff.
+		attempt_next_endpoint = !m_web->endpoints.empty();
 	}
 
 	if (ec == errors::uninteresting_upload_peer && m_web)
@@ -361,10 +369,18 @@ void web_peer_connection::disconnect(error_code const& ec
 			, std::bind(&aux::torrent::maybe_connect_web_seeds, t));
 	}
 
-	if (error >= failure)
+	if (error >= failure && !attempt_next_endpoint)
 	{
 		m_web->retry = std::max(m_web->retry, aux::time_now32()
 			+ seconds32(m_settings.get_int(settings_pack::urlseed_wait_retry)));
+	}
+
+	if (attempt_next_endpoint && t)
+	{
+		// disconnect() clears m_web->peer_info.connection after this function
+		// returns, so the reconnect has to be posted rather than called here.
+		post(get_context()
+			, std::bind(&aux::torrent::maybe_connect_web_seeds, t));
 	}
 
 	peer_connection::disconnect(ec, op, error);
