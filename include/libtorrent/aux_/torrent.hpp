@@ -150,6 +150,15 @@ namespace libtorrent::aux {
 		// pointer, when the web seed is connected
 		ipv4_peer peer_info{tcp::endpoint(), true, {}};
 
+		// Nodestone: payload bytes this seed had delivered at the last stall
+		// sample, or -1 when it is not connected. The delta between samples is
+		// what decides whether the seed is worth its connection slot.
+		std::int64_t ns_last_payload = -1;
+
+		// Nodestone: consecutive one-second samples in which this seed
+		// delivered less than ``ns_web_seed_stall_rate``.
+		int ns_stall_samples = 0;
+
 		// this is initialized to true, but if we discover the
 		// server not to support it, it's set to false, and we
 		// make larger requests.
@@ -575,6 +584,11 @@ namespace libtorrent::aux {
 		// see if we need to connect to web seeds, and if so,
 		// connect to them
 		void maybe_connect_web_seeds();
+
+		// Nodestone (NCP): drops web seeds that have stopped delivering
+		// payload, so the connection slot goes to another source. See
+		// ``ns_web_seed_stall_timeout``.
+		void check_web_seed_stalls();
 
 		std::string name() const;
 		aux::allocation_slot name_idx(aux::stack_allocator& a);
@@ -1543,6 +1557,11 @@ namespace libtorrent::aux {
 		// invalidated as entries are added and removed from this list, hence the
 		// std::list
 		std::list<web_seed_t> m_web_seeds;
+
+		// Nodestone: how many web seeds this torrent has dropped for stalling,
+		// capped by ``ns_web_seed_stall_limit``. Reset whenever a seed makes
+		// progress, so the cap only bounds a torrent whose sources are all dead.
+		int m_ns_web_seed_stall_retries = 0;
 
 #ifndef TORRENT_DISABLE_EXTENSIONS
 		std::list<std::shared_ptr<torrent_plugin>> m_extensions;

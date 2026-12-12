@@ -392,7 +392,11 @@ namespace {
 		SET(min_websocket_announce_interval, 1 * 60, nullptr),
 		SET(webtorrent_connection_timeout, 2 * 60, nullptr),
 		SET(max_webtorrent_offers, 10, nullptr),
-		SET(ns_source_filter, 0, nullptr)
+		SET(ns_source_filter, 0, nullptr),
+		SET(ns_web_seed_stall_timeout, 15, nullptr),
+		SET(ns_web_seed_stall_rate, 1, nullptr),
+		SET(ns_web_seed_dwell, 8, nullptr),
+		SET(ns_web_seed_stall_limit, 24, nullptr)
 	}});
 	// clang-format on
 

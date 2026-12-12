@@ -2231,6 +2231,31 @@ namespace aux {
 			// 2 = origin only.
 			ns_source_filter,
 
+			// Nodestone (NCP) extension: seconds a web seed may deliver no
+			// payload bytes before it is dropped and its slot is offered to
+			// another source. Every Nodestone torrent is pure-HTTP with many
+			// URL seeds, so one slow origin used to hold a piece until the
+			// request timed out, costing tens of seconds per stall. 0 disables
+			// the check (the pre-extension behaviour). Default 15.
+			ns_web_seed_stall_timeout,
+
+			// Nodestone extension: payload bytes per second a web seed must
+			// sustain, averaged over the stall window, to count as making
+			// progress. Default 1 (i.e. "anything at all").
+			ns_web_seed_stall_rate,
+
+			// Nodestone extension: seconds a web seed that was dropped for
+			// stalling is held back before it may be retried, so that the other
+			// sources are tried first instead of the dead one being
+			// reconnected immediately. Default 8.
+			ns_web_seed_dwell,
+
+			// Nodestone extension: how many times one torrent may drop a web
+			// seed for stalling before it stops trying. Without a cap a
+			// torrent whose sources are all dead would keep reconnecting
+			// forever. Default 24.
+			ns_web_seed_stall_limit,
+
 			max_int_setting_internal
 		};
 

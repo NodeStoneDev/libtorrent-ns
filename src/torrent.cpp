@@ -11286,6 +11286,7 @@ namespace {
 
 		// ---- WEB SEEDS ----
 
+		check_web_seed_stalls();
 		maybe_connect_web_seeds();
 
 		m_swarm_last_seen_complete = m_last_seen_complete;
@@ -11384,6 +11385,73 @@ namespace {
 	namespace {
 		int zero_or(int const val, int const def_val)
 		{ return (val <= 0) ? def_val : val; }
+	}
+
+	// Nodestone (NCP): a pure-HTTP torrent has many URL seeds, so a seed that
+	// stops delivering payload should cost one stall window, not the request
+	// timeout. Each second we compare every connected web seed's payload total
+	// with its previous sample; a seed below `ns_web_seed_stall_rate` for
+	// `ns_web_seed_stall_timeout` consecutive samples is disconnected and held
+	// back for `ns_web_seed_dwell` seconds, which frees its slot for the next
+	// source in `maybe_connect_web_seeds()`.
+	void torrent::check_web_seed_stalls()
+	{
+		TORRENT_ASSERT(is_single_thread());
+
+		int const stall_timeout = settings().get_int(settings_pack::ns_web_seed_stall_timeout);
+		if (stall_timeout <= 0 || m_web_seeds.empty()) return;
+		if (m_ns_web_seed_stall_retries >= settings().get_int(settings_pack::ns_web_seed_stall_limit))
+			return;
+
+		std::int64_t const min_rate = settings().get_int(settings_pack::ns_web_seed_stall_rate);
+		int const dwell = settings().get_int(settings_pack::ns_web_seed_dwell);
+
+		std::vector<peer_connection_interface*> dropped;
+		for (auto& web : m_web_seeds)
+		{
+			peer_connection_interface* const p = web.peer_info.connection;
+			if (p == nullptr)
+			{
+				web.ns_last_payload = -1;
+				web.ns_stall_samples = 0;
+				continue;
+			}
+
+			std::int64_t const total = p->statistics().total_payload_download();
+			if (web.ns_last_payload < 0)
+			{
+				web.ns_last_payload = total;
+				web.ns_stall_samples = 0;
+				continue;
+			}
+
+			std::int64_t const delta = total - web.ns_last_payload;
+			web.ns_last_payload = total;
+			if (delta >= min_rate)
+			{
+				web.ns_stall_samples = 0;
+				// This seed is pulling its weight: whatever went wrong earlier
+				// is over, so the retry budget starts over too.
+				m_ns_web_seed_stall_retries = 0;
+				continue;
+			}
+
+			if (++web.ns_stall_samples < stall_timeout) continue;
+
+			web.ns_stall_samples = 0;
+			web.ns_last_payload = -1;
+			web.retry = aux::time_now32() + seconds32(dwell);
+			++m_ns_web_seed_stall_retries;
+			dropped.push_back(p);
+			if (m_ns_web_seed_stall_retries >=
+				settings().get_int(settings_pack::ns_web_seed_stall_limit))
+				break;
+		}
+
+		// Disconnecting walks the connection list, so it happens once the web
+		// seed list is no longer being iterated.
+		for (auto* p : dropped)
+			p->disconnect(errors::timed_out, operation_t::bittorrent);
 	}
 
 	void torrent::maybe_connect_web_seeds()
