@@ -62,6 +62,12 @@ namespace libtorrent::aux {
 
 		bool const time_critical_mode = t.num_time_critical_pieces() > 0;
 
+		// Nodestone: NS web-seed connections are capped by the scheduler's
+		// rate * horizon budget. The cap applies even when the connection
+		// normally prefers contiguous blocks, so a fast source cannot queue
+		// more than its fair share ahead of slower ones.
+		bool const ns_limited = t.ns_scheduler_apply(c);
+
 		// in time critical mode, only have 1 outstanding request at a time
 		// via normal requests
 		int const desired_queue_size = c.desired_queue_size();
@@ -193,7 +199,8 @@ namespace libtorrent::aux {
 
 		for (piece_block const& pb : interesting_pieces)
 		{
-			if (prefer_contiguous_blocks == 0 && num_requests <= 0) break;
+			if ((prefer_contiguous_blocks == 0 || ns_limited) && num_requests <= 0)
+				break;
 
 			int num_block_requests = p.num_peers(pb);
 			if (num_block_requests > 0)

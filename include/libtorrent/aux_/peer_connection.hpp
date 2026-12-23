@@ -522,6 +522,11 @@ namespace libtorrent::aux {
 			return (m_endgame_mode || m_snubbed) ? 1 : m_desired_queue_size;
 		}
 
+		// Nodestone (NCP) scheduler: cap the number of blocks this connection
+		// may keep in flight. A value <= 0 disables the override and lets the
+		// normal request_queue_time model take over again.
+		void set_ns_sched_queue_size(int blocks);
+
 		// compares this connection against the given connection
 		// for which one is more eligible for an unchoke.
 		// returns true if this is more eligible
@@ -1069,6 +1074,10 @@ namespace libtorrent::aux {
 		// at the remote end.
 		// TODO: 2 rename this target queue size
 		std::uint16_t m_desired_queue_size = 4;
+
+		// Nodestone (NCP) scheduler override. 0 means "not managed by the
+		// scheduler"; otherwise it is the block limit for this connection.
+		std::uint16_t m_ns_sched_queue_size = 0;
 
 		// if set to non-zero, this peer will always prefer
 		// to request entire n pieces, rather than blocks.

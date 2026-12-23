@@ -216,6 +216,7 @@ set(libtorrent_aux_include_files
 	netlink.hpp
 	netlink_utils.hpp
 	noexcept_movable.hpp
+	ns_scheduler.hpp
 	numeric_cast.hpp
 	packet_buffer.hpp
 	packet_pool.hpp

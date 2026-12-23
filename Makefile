@@ -632,6 +632,7 @@ HEADERS = \
   aux_/netlink.hpp                  \
   aux_/netlink_utils.hpp            \
   aux_/noexcept_movable.hpp         \
+  aux_/ns_scheduler.hpp             \
   aux_/numeric_cast.hpp             \
   aux_/open_mode.hpp                \
   aux_/packet_buffer.hpp            \
@@ -1246,4 +1247,3 @@ dist: FORCE
 	tar -czf libtorrent-rasterbar-${VERSION}.tar.gz libtorrent-rasterbar-${VERSION}
 
 FORCE:
-

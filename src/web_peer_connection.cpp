@@ -880,6 +880,7 @@ void web_peer_connection::handle_redirect(int const bytes_left)
 		if (m_web->have_files[file_index])
 		{
 			m_web->have_files.clear_bit(file_index);
+			t->ns_sync_web_seed_group(m_web);
 #ifndef TORRENT_DISABLE_LOGGING
 			peer_log(peer_log_alert::info, peer_log_alert::missing_file, "redirection | file: %d"
 				, static_cast<int>(file_index));
@@ -1033,6 +1034,7 @@ void web_peer_connection::on_receive(error_code const& error
 					file_request_t const& file_req = m_file_requests.front();
 					m_web->have_files.resize(t->torrent_file().num_files(), true);
 					m_web->have_files.clear_bit(file_req.file_index);
+					t->ns_sync_web_seed_group(m_web);
 
 #ifndef TORRENT_DISABLE_LOGGING
 					peer_log(peer_log_alert::info, peer_log_alert::missing_file, "http-code: %d | file: %d"

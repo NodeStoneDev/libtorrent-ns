@@ -75,6 +75,7 @@ see LICENSE file.
 #include "libtorrent/aux_/ssl.hpp"
 #include "libtorrent/aux_/tracker_list.hpp"
 #include "libtorrent/web_seed_entry.hpp"
+#include "libtorrent/aux_/ns_scheduler.hpp"
 
 #if TORRENT_USE_RTC
     #include "libtorrent/aux_/rtc_signaling.hpp"
@@ -222,6 +223,13 @@ namespace libtorrent::aux {
 		// Nodestone torrent map its BitTorrent v2 file tree onto HTTP URLs.
 		std::map<file_index_t, std::string> ns_paths;
 
+		// Nodestone (NCP) scheduler: NS-owned HTTP seeds that share a base
+		// URL form one source group. The primary entry has ns_lane == 0;
+		// additional connections to the same URL are ephemeral clones with
+		// ns_lane > 0. Non-NS web seeds leave this empty and are unaffected.
+		std::string ns_lane_group;
+		std::uint8_t ns_lane = 0;
+
 		// if this bitfield is non-empty, it represents the files this web server
 		// has.
 		typed_bitfield<file_index_t> have_files;
@@ -247,6 +255,8 @@ namespace libtorrent::aux {
 			restart_piece = std::move(rhs.restart_piece);
 			redirects = std::move(rhs.redirects);
 			ns_paths = std::move(rhs.ns_paths);
+			ns_lane_group = std::move(rhs.ns_lane_group);
+			ns_lane = std::move(rhs.ns_lane);
 			have_files = std::move(rhs.have_files);
 			return *this;
 		}
@@ -589,6 +599,15 @@ namespace libtorrent::aux {
 		// payload, so the connection slot goes to another source. See
 		// ``ns_web_seed_stall_timeout``.
 		void check_web_seed_stalls();
+
+		// Nodestone (NCP) download scheduler. It observes the payload rate of
+		// every NS web-seed connection, limits each connection's in-flight
+		// queue to its rate * horizon, and maintains a dynamic number of
+		// HTTP lanes per source. No-op for ordinary BitTorrent peers.
+		void ns_scheduler_tick();
+		void ns_ensure_web_seed_lanes();
+		bool ns_scheduler_apply(peer_connection& c);
+		void ns_sync_web_seed_group(web_seed_t* web);
 
 		std::string name() const;
 		aux::allocation_slot name_idx(aux::stack_allocator& a);
@@ -1562,6 +1581,11 @@ namespace libtorrent::aux {
 		// capped by ``ns_web_seed_stall_limit``. Reset whenever a seed makes
 		// progress, so the cap only bounds a torrent whose sources are all dead.
 		int m_ns_web_seed_stall_retries = 0;
+
+		// Nodestone: scheduler state. m_ns_lane_targets is refreshed once per
+		// second and consumed by ns_ensure_web_seed_lanes().
+		ns_sched::scheduler m_ns_scheduler;
+		std::map<std::string, std::uint32_t> m_ns_lane_targets;
 
 #ifndef TORRENT_DISABLE_EXTENSIONS
 		std::list<std::shared_ptr<torrent_plugin>> m_extensions;
