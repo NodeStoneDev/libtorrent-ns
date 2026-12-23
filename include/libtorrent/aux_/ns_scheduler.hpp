@@ -303,12 +303,13 @@ public:
 			candidates.push_back(std::move(c));
 		}
 
-		std::sort(candidates.begin(), candidates.end(),
-			[](candidate const& a, candidate const& b)
-			{
-				if (a.rate_short != b.rate_short) return a.rate_short > b.rate_short;
-				return a.group < b.group;
-			});
+			std::sort(candidates.begin(), candidates.end(),
+				[](candidate const& a, candidate const& b)
+				{
+					if (a.rate_short > b.rate_short) return true;
+					if (a.rate_short < b.rate_short) return false;
+					return a.group < b.group;
+				});
 
 		// Every group with a live connection gets at least one lane if the
 		// global budget allows it. Slower groups lose out only when the total
@@ -330,7 +331,8 @@ public:
 				if (c.lanes == 0 || c.lanes >= c.demand) continue;
 				double const score = c.rate_short / double(c.lanes);
 				if (score > best_score
-					|| (score == best_score && best != nullptr && c.group < best->group))
+					|| (best != nullptr && !(score < best_score)
+						&& c.group < best->group))
 				{
 					best_score = score;
 					best = &c;

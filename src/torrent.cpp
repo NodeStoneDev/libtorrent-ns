@@ -10667,9 +10667,9 @@ namespace {
 			std::string const s = ns_normalize_scheme(raw);
 			if (s.empty()) continue;
 			if (std::find(schemes.begin(), schemes.end(), s) != schemes.end()) continue;
-			schemes.push_back(s);
+			schemes.emplace_back(s);
 		}
-		if (schemes.empty()) schemes.push_back("https");
+		if (schemes.empty()) schemes.emplace_back("https");
 
 		// mirror prefixes, keyed by their (normalized) origin host
 		std::map<std::string, std::vector<std::string>> mirror_prefixes;
@@ -11610,7 +11610,7 @@ namespace {
 
 		for (auto& [group, entries] : groups)
 		{
-			std::list<web_seed_t>::iterator primary = m_web_seeds.end();
+			auto primary = m_web_seeds.end();
 			std::uint8_t next_lane = 1;
 			std::vector<std::list<web_seed_t>::iterator> extra;
 			for (auto it : entries)
@@ -11672,8 +11672,7 @@ namespace {
 	{
 		aux::torrent_peer* const pi = c.peer_info_struct();
 		if (pi == nullptr) return false;
-		peer_connection_interface* const iface =
-			static_cast<peer_connection_interface*>(&c);
+		auto* const iface = static_cast<peer_connection_interface*>(&c);
 		for (auto& web : m_web_seeds)
 		{
 			if (static_cast<aux::torrent_peer*>(&web.peer_info) != pi) continue;
