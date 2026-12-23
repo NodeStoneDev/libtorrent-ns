@@ -11479,7 +11479,8 @@ namespace {
 
 			bool any_connected = false;
 			std::int64_t total = 0;
-			std::int64_t last = -1;
+			std::int64_t last = 0;
+			bool have_last = false;
 			int samples = 0;
 			std::vector<peer_connection_interface*> conns;
 			for (auto* web : webs)
@@ -11489,7 +11490,10 @@ namespace {
 				total += web->peer_info.connection->statistics().total_payload_download();
 				conns.push_back(web->peer_info.connection);
 				if (web->ns_last_payload >= 0)
-					last = web->ns_last_payload;
+				{
+					last += web->ns_last_payload;
+					have_last = true;
+				}
 				samples = (std::max)(samples, web->ns_stall_samples);
 			}
 			if (!any_connected)
@@ -11501,7 +11505,7 @@ namespace {
 				}
 				continue;
 			}
-			if (last < 0 || total < last)
+			if (!have_last || total < last)
 			{
 				for (auto* web : webs)
 				{
@@ -11668,6 +11672,8 @@ namespace {
 	{
 		aux::torrent_peer* const pi = c.peer_info_struct();
 		if (pi == nullptr) return false;
+		peer_connection_interface* const iface =
+			static_cast<peer_connection_interface*>(&c);
 		for (auto& web : m_web_seeds)
 		{
 			if (static_cast<aux::torrent_peer*>(&web.peer_info) != pi) continue;
@@ -11675,7 +11681,7 @@ namespace {
 			std::int64_t const now_ms =
 				total_milliseconds(aux::time_now().time_since_epoch());
 			std::int64_t const cap = m_ns_scheduler.inflight_cap_bytes(
-				reinterpret_cast<std::uintptr_t>(&c), now_ms);
+				reinterpret_cast<std::uintptr_t>(iface), now_ms);
 			int const blocks = int((std::max)(
 				std::int64_t(1), (cap + default_block_size - 1) / default_block_size));
 			c.set_ns_sched_queue_size(blocks);
