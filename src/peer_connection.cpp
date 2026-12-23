@@ -4857,6 +4857,19 @@ namespace {
 		return int(m_max_out_request_queue);
 	}
 
+	void peer_connection::set_ns_sched_queue_size(int const blocks)
+	{
+		if (blocks <= 0)
+		{
+			m_ns_sched_queue_size = 0;
+			return;
+		}
+		int const clamped = (std::min)(blocks, int(m_max_out_request_queue));
+		m_ns_sched_queue_size = static_cast<std::uint16_t>(
+			(std::max)(1, clamped));
+		m_desired_queue_size = m_ns_sched_queue_size;
+	}
+
 	void peer_connection::update_desired_queue_size()
 	{
 		TORRENT_ASSERT(is_single_thread());
@@ -4899,6 +4912,13 @@ namespace {
 			m_desired_queue_size = m_max_out_request_queue;
 		if (m_desired_queue_size < min_request_queue)
 			m_desired_queue_size = min_request_queue;
+		if (m_ns_sched_queue_size != 0)
+		{
+			m_desired_queue_size = (std::min)(
+				m_ns_sched_queue_size, m_max_out_request_queue);
+			if (m_desired_queue_size == 0)
+				m_desired_queue_size = 1;
+		}
 
 #ifndef TORRENT_DISABLE_LOGGING
 		if (previous_queue_size != m_desired_queue_size)

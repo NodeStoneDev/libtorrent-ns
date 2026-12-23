@@ -10721,7 +10721,15 @@ namespace {
 			web_seed_t* web = add_web_seed(base, {}, {}, ephemeral);
 			if (web == nullptr) return;
 			bool const created_now = m_web_seeds.size() != seeds_before;
-			if (created_now) ns_owned_seeds.insert(base);
+			if (created_now)
+			{
+				ns_owned_seeds.insert(base);
+				// Every URL added by Nodestone is its own source group. The
+				// scheduler adds extra lanes to the same URL as ephemeral
+				// clones; primary entries created by callers are untouched.
+				web->ns_lane_group = base;
+				web->ns_lane = 0;
+			}
 
 			if (ns_owned_seeds.count(base) != 0)
 			{
@@ -11286,6 +11294,7 @@ namespace {
 
 		// ---- WEB SEEDS ----
 
+		ns_scheduler_tick();
 		check_web_seed_stalls();
 		maybe_connect_web_seeds();
 
@@ -11409,6 +11418,11 @@ namespace {
 		std::vector<peer_connection_interface*> dropped;
 		for (auto& web : m_web_seeds)
 		{
+			// NS groups are sampled as a whole below. Sampling each lane
+			// separately would drop an idle clone while its siblings are
+			// still pulling.
+			if (!web.ns_lane_group.empty()) continue;
+
 			peer_connection_interface* const p = web.peer_info.connection;
 			if (p == nullptr)
 			{
@@ -11448,10 +11462,237 @@ namespace {
 				break;
 		}
 
+		// Aggregate NS lanes per source group. A group only counts as stalled
+		// when the sum of all its lanes delivers too little; when it stalls,
+		// every lane is disconnected and retried together.
+		std::map<std::string, std::vector<web_seed_t*>> groups;
+		for (auto& web : m_web_seeds)
+		{
+			if (!web.ns_lane_group.empty())
+				groups[web.ns_lane_group].push_back(&web);
+		}
+		for (auto& [group, webs] : groups)
+		{
+			if (m_ns_web_seed_stall_retries >=
+				settings().get_int(settings_pack::ns_web_seed_stall_limit))
+				break;
+
+			bool any_connected = false;
+			std::int64_t total = 0;
+			std::int64_t last = -1;
+			int samples = 0;
+			std::vector<peer_connection_interface*> conns;
+			for (auto* web : webs)
+			{
+				if (web->peer_info.connection == nullptr) continue;
+				any_connected = true;
+				total += web->peer_info.connection->statistics().total_payload_download();
+				conns.push_back(web->peer_info.connection);
+				if (web->ns_last_payload >= 0)
+					last = web->ns_last_payload;
+				samples = (std::max)(samples, web->ns_stall_samples);
+			}
+			if (!any_connected)
+			{
+				for (auto* web : webs)
+				{
+					web->ns_last_payload = -1;
+					web->ns_stall_samples = 0;
+				}
+				continue;
+			}
+			if (last < 0 || total < last)
+			{
+				for (auto* web : webs)
+				{
+					web->ns_last_payload = total;
+					web->ns_stall_samples = 0;
+				}
+				continue;
+			}
+
+			std::int64_t const delta = total - last;
+			for (auto* web : webs)
+				web->ns_last_payload = total;
+			if (delta >= min_rate)
+			{
+				for (auto* web : webs)
+					web->ns_stall_samples = 0;
+				m_ns_web_seed_stall_retries = 0;
+				continue;
+			}
+
+			++samples;
+			if (samples < stall_timeout)
+			{
+				for (auto* web : webs)
+					web->ns_stall_samples = samples;
+				continue;
+			}
+
+			for (auto* web : webs)
+			{
+				web->ns_stall_samples = 0;
+				web->ns_last_payload = -1;
+				web->retry = aux::time_now32() + seconds32(dwell);
+			}
+			++m_ns_web_seed_stall_retries;
+			dropped.insert(dropped.end(), conns.begin(), conns.end());
+		}
+
 		// Disconnecting walks the connection list, so it happens once the web
 		// seed list is no longer being iterated.
 		for (auto* p : dropped)
 			p->disconnect(errors::timed_out, operation_t::bittorrent);
+	}
+
+	void torrent::ns_scheduler_tick()
+	{
+		TORRENT_ASSERT(is_single_thread());
+		if (!m_torrent_file || !m_torrent_file->has_ns_metadata()) return;
+
+		std::int64_t const now_ms =
+			total_milliseconds(aux::time_now().time_since_epoch());
+
+		std::vector<ns_sched::observation> obs;
+		obs.reserve(m_web_seeds.size());
+		for (auto& web : m_web_seeds)
+		{
+			if (web.ns_lane_group.empty()) continue;
+			peer_connection_interface* const p = web.peer_info.connection;
+			if (p == nullptr) continue;
+			ns_sched::observation o;
+			o.id = reinterpret_cast<std::uintptr_t>(p);
+			o.group = web.ns_lane_group;
+			o.total_bytes = static_cast<std::uint64_t>(
+				p->statistics().total_payload_download());
+			o.laneable = true;
+			o.webseed = true;
+			obs.push_back(std::move(o));
+		}
+		m_ns_scheduler.observe(now_ms, obs);
+
+		int const max_total = zero_or(
+			settings().get_int(settings_pack::max_web_seed_connections), 100);
+		m_ns_lane_targets = m_ns_scheduler.target_lanes(
+			static_cast<std::uint32_t>((std::max)(0, max_total)));
+
+		ns_ensure_web_seed_lanes();
+
+		for (auto& web : m_web_seeds)
+		{
+			if (web.ns_lane_group.empty()) continue;
+			peer_connection_interface* const p = web.peer_info.connection;
+			if (p == nullptr) continue;
+			std::int64_t const cap = m_ns_scheduler.inflight_cap_bytes(
+				reinterpret_cast<std::uintptr_t>(p), now_ms);
+			int const blocks = int((std::max)(
+				std::int64_t(1), (cap + default_block_size - 1) / default_block_size));
+			static_cast<peer_connection*>(p)->set_ns_sched_queue_size(blocks);
+		}
+	}
+
+	void torrent::ns_ensure_web_seed_lanes()
+	{
+		TORRENT_ASSERT(is_single_thread());
+		if (!m_torrent_file || !m_torrent_file->has_ns_metadata()) return;
+
+		std::map<std::string, std::vector<std::list<web_seed_t>::iterator>> groups;
+		for (auto i = m_web_seeds.begin(); i != m_web_seeds.end(); ++i)
+		{
+			if (!i->ns_lane_group.empty())
+				groups[i->ns_lane_group].push_back(i);
+		}
+
+		for (auto& [group, entries] : groups)
+		{
+			std::list<web_seed_t>::iterator primary = m_web_seeds.end();
+			std::uint8_t next_lane = 1;
+			std::vector<std::list<web_seed_t>::iterator> extra;
+			for (auto it : entries)
+			{
+				if (it->ns_lane == 0 && primary == m_web_seeds.end())
+					primary = it;
+				else
+				{
+					extra.push_back(it);
+					next_lane = (std::max)(next_lane,
+						static_cast<std::uint8_t>(it->ns_lane + 1));
+				}
+			}
+			if (primary == m_web_seeds.end()) continue;
+
+			auto const found = m_ns_lane_targets.find(group);
+			std::uint32_t desired = found != m_ns_lane_targets.end()
+				? found->second : 1;
+			desired = (std::max)(std::uint32_t(1),
+				(std::min)(desired, std::uint32_t(8)));
+
+			int const current = int(entries.size());
+			if (current < int(desired))
+			{
+				for (int n = current; n < int(desired); ++n)
+				{
+					web_seed_t clone = *primary;
+					clone.peer_info = ipv4_peer(tcp::endpoint(), true, {});
+					clone.retry = aux::time_now32();
+					clone.endpoints.clear();
+					clone.resolving = false;
+					clone.removed = false;
+					clone.disabled = false;
+					clone.ephemeral = true;
+					clone.interesting = true;
+					clone.restart_request = { piece_index_t(-1), -1, -1 };
+					clone.restart_piece.clear();
+					clone.ns_last_payload = -1;
+					clone.ns_stall_samples = 0;
+					clone.ns_lane = next_lane++;
+					m_web_seeds.push_back(std::move(clone));
+				}
+			}
+			else if (current > int(desired))
+			{
+				int excess = current - int(desired);
+				for (auto it = extra.rbegin(); it != extra.rend() && excess > 0;
+					++it, --excess)
+				{
+					if ((*it)->peer_info.connection != nullptr || (*it)->resolving)
+						continue;
+					m_web_seeds.erase(*it);
+				}
+			}
+		}
+	}
+
+	bool torrent::ns_scheduler_apply(peer_connection& c)
+	{
+		aux::torrent_peer* const pi = c.peer_info_struct();
+		if (pi == nullptr) return false;
+		for (auto& web : m_web_seeds)
+		{
+			if (static_cast<aux::torrent_peer*>(&web.peer_info) != pi) continue;
+			if (web.ns_lane_group.empty()) return false;
+			std::int64_t const now_ms =
+				total_milliseconds(aux::time_now().time_since_epoch());
+			std::int64_t const cap = m_ns_scheduler.inflight_cap_bytes(
+				reinterpret_cast<std::uintptr_t>(&c), now_ms);
+			int const blocks = int((std::max)(
+				std::int64_t(1), (cap + default_block_size - 1) / default_block_size));
+			c.set_ns_sched_queue_size(blocks);
+			return true;
+		}
+		return false;
+	}
+
+	void torrent::ns_sync_web_seed_group(web_seed_t* web)
+	{
+		if (web == nullptr || web->ns_lane_group.empty()) return;
+		for (auto& other : m_web_seeds)
+		{
+			if (&other == web || other.ns_lane_group != web->ns_lane_group) continue;
+			other.have_files = web->have_files;
+			other.interesting = web->interesting;
+		}
 	}
 
 	void torrent::maybe_connect_web_seeds()
@@ -11473,6 +11714,8 @@ namespace {
 		if (is_i2p() && !settings().get_bool(settings_pack::allow_i2p_mixed))
 			return;
 #endif
+
+		ns_ensure_web_seed_lanes();
 
 		// when set to unlimited, use 100 as the limit
 		int limit = zero_or(settings().get_int(settings_pack::max_web_seed_connections)
