@@ -11877,6 +11877,55 @@ namespace {
 		TORRENT_ASSERT(is_single_thread());
 		if (!m_torrent_file || !m_torrent_file->has_ns_metadata()) return;
 
+		// Ordinary peers are usually much faster than the public HTTP web
+		// seeds, and a piece already queued on a stalled HTTP request cannot
+		// be picked by a peer until that request times out. While peers are
+		// carrying the download well, keep the web seeds out of the way;
+		// restore them if the peers stall or go away.
+		std::vector<peer_connection*> active_web_conns;
+		int regular_peers = 0;
+		double regular_rate = 0.0;
+		for (auto const& web : m_web_seeds)
+			if (web.peer_info.connection != nullptr)
+				active_web_conns.push_back(static_cast<peer_connection*>(
+					web.peer_info.connection));
+		for (auto const* p : m_connections)
+		{
+			bool const is_web_seed = std::any_of(m_web_seeds.begin(), m_web_seeds.end(),
+				[p](web_seed_t const& ws) { return ws.peer_info.connection == p; });
+			if (is_web_seed) continue;
+			++regular_peers;
+			regular_rate += double(p->statistics().download_payload_rate());
+		}
+		constexpr double peer_priority_rate = 1024.0 * 1024.0;
+		constexpr double peer_slow_rate = 512.0 * 1024.0;
+		if (!m_ns_peer_priority)
+		{
+			if (regular_peers > 0 && regular_rate >= peer_priority_rate)
+			{
+				m_ns_peer_priority = true;
+				m_ns_peer_slow_ticks = 0;
+				for (auto* p : active_web_conns)
+					p->disconnect(errors::timed_out, operation_t::bittorrent);
+			}
+		}
+		else
+		{
+			if (regular_peers == 0 || regular_rate < peer_slow_rate)
+			{
+				if (++m_ns_peer_slow_ticks >= 2)
+				{
+					m_ns_peer_priority = false;
+					m_ns_peer_slow_ticks = 0;
+					for (auto& web : m_web_seeds)
+						web.retry = aux::time_now32();
+				}
+			}
+			else
+				m_ns_peer_slow_ticks = 0;
+		}
+		if (m_ns_peer_priority) return;
+
 		std::int64_t const now_ms =
 			total_milliseconds(aux::time_now().time_since_epoch());
 
@@ -11905,13 +11954,23 @@ namespace {
 
 		ns_ensure_web_seed_lanes();
 
+		// Web seeds and ordinary peers compete for the same pieces. When a
+		// peer is connected, only let the web seeds keep a small aggregate
+		// pipeline in flight so the peer can take the unclaimed pieces
+		// immediately instead of being starved behind a long HTTP queue.
+		int const web_connections = int(active_web_conns.size());
+		std::int64_t const web_budget = regular_peers > 0
+			? std::int64_t(8 * 1024 * 1024)
+			: std::int64_t(64 * 1024 * 1024);
+		std::int64_t const lane_budget = web_budget / (std::max)(1, web_connections);
+
 		for (auto& web : m_web_seeds)
 		{
 			if (web.ns_lane_group.empty()) continue;
 			peer_connection_interface* const p = web.peer_info.connection;
 			if (p == nullptr) continue;
-			std::int64_t const cap = m_ns_scheduler.inflight_cap_bytes(
-				reinterpret_cast<std::uintptr_t>(p), now_ms);
+			std::int64_t const cap = (std::min)(m_ns_scheduler.inflight_cap_bytes(
+				reinterpret_cast<std::uintptr_t>(p), now_ms), lane_budget);
 			int const blocks = int((std::max)(
 				std::int64_t(1), (cap + default_block_size - 1) / default_block_size));
 			static_cast<peer_connection*>(p)->set_ns_sched_queue_size(blocks);
@@ -11952,7 +12011,7 @@ namespace {
 			std::uint32_t desired = found != m_ns_lane_targets.end()
 				? found->second : 1;
 			desired = (std::max)(std::uint32_t(1),
-				(std::min)(desired, std::uint32_t(8)));
+				(std::min)(desired, m_ns_scheduler.cfg().max_lanes_per_group));
 
 			int const current = int(entries.size());
 			if (current < int(desired))
@@ -12001,8 +12060,22 @@ namespace {
 			if (web.ns_lane_group.empty()) return false;
 			std::int64_t const now_ms =
 				total_milliseconds(aux::time_now().time_since_epoch());
-			std::int64_t const cap = m_ns_scheduler.inflight_cap_bytes(
-				reinterpret_cast<std::uintptr_t>(iface), now_ms);
+			int web_connections = 0;
+			for (auto const& w : m_web_seeds)
+				if (w.peer_info.connection != nullptr) ++web_connections;
+			int regular_peers = 0;
+			for (auto const* p : m_connections)
+			{
+				bool const is_web_seed = std::any_of(m_web_seeds.begin(), m_web_seeds.end(),
+					[p](web_seed_t const& ws) { return ws.peer_info.connection == p; });
+				if (!is_web_seed) ++regular_peers;
+			}
+			std::int64_t const web_budget = regular_peers > 0
+				? std::int64_t(8 * 1024 * 1024)
+				: std::int64_t(64 * 1024 * 1024);
+			std::int64_t const lane_budget = web_budget / (std::max)(1, web_connections);
+			std::int64_t const cap = (std::min)(m_ns_scheduler.inflight_cap_bytes(
+				reinterpret_cast<std::uintptr_t>(iface), now_ms), lane_budget);
 			int const blocks = int((std::max)(
 				std::int64_t(1), (cap + default_block_size - 1) / default_block_size));
 			c.set_ns_sched_queue_size(blocks);
@@ -12025,6 +12098,7 @@ namespace {
 	void torrent::maybe_connect_web_seeds()
 	{
 		if (m_abort) return;
+		if (m_ns_peer_priority) return;
 
 		// if we have everything we want we don't need to connect to any web-seed
 		if (m_web_seeds.empty()

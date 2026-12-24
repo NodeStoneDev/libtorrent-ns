@@ -1594,6 +1594,11 @@ namespace libtorrent::aux {
 		// second and consumed by ns_ensure_web_seed_lanes().
 		ns_sched::scheduler m_ns_scheduler;
 		std::map<std::string, std::uint32_t> m_ns_lane_targets;
+		// Nodestone: a healthy regular peer already supplies better throughput
+		// than the HTTP web seeds. Drop the web seeds while that holds and
+		// bring them back if the peer stalls or disappears.
+		bool m_ns_peer_priority = false;
+		int m_ns_peer_slow_ticks = 0;
 
 #ifndef TORRENT_DISABLE_EXTENSIONS
 		std::list<std::shared_ptr<torrent_plugin>> m_extensions;
