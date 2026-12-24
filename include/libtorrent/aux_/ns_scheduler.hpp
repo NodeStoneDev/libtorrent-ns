@@ -58,9 +58,13 @@ struct config
 	double long_tau_ms = 6000.0;
 
 	// A group is granted another lane for each lane_target_bytes of its
-	// in-flight budget.
+	// in-flight budget. The per-group cap must not be smaller than the global
+	// lane budget: a torrent such as Minecraft has one host (resources.
+	// download.minecraft.net) that carries nearly all of its bytes, and
+	// capping that host at eight connections while the plain engine uses 64
+	// leaves most of the available bandwidth unused.
 	std::int64_t lane_target_bytes = 512 * 1024;
-	std::uint32_t max_lanes_per_group = 8;
+	std::uint32_t max_lanes_per_group = 64;
 
 	// Idle entries are dropped after this long without an observation.
 	std::int64_t idle_forget_ms = 5000;
