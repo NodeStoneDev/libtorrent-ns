@@ -252,9 +252,12 @@ namespace libtorrent::aux {
 			retry = std::move(rhs.retry);
 			endpoints = std::move(rhs.endpoints);
 			peer_info = std::move(rhs.peer_info);
+			ns_last_payload = std::move(rhs.ns_last_payload);
+			ns_stall_samples = std::move(rhs.ns_stall_samples);
 			supports_keepalive = std::move(rhs.supports_keepalive);
 			resolving = std::move(rhs.resolving);
 			removed = std::move(rhs.removed);
+			interesting = std::move(rhs.interesting);
 			ephemeral = std::move(rhs.ephemeral);
 			no_local_ips = std::move(rhs.no_local_ips);
 			redirect_depth = std::move(rhs.redirect_depth);
@@ -265,6 +268,7 @@ namespace libtorrent::aux {
 			ns_paths = std::move(rhs.ns_paths);
 			ns_lane_group = std::move(rhs.ns_lane_group);
 			ns_lane = std::move(rhs.ns_lane);
+			ns_is_origin = std::move(rhs.ns_is_origin);
 			have_files = std::move(rhs.have_files);
 			return *this;
 		}
