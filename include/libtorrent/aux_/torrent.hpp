@@ -33,6 +33,8 @@ see LICENSE file.
 #include <memory> // for unique_ptr
 #include <mutex>
 #include <optional>
+#include <map>
+#include <string>
 
 #include "libtorrent/aux_/disable_warnings_push.hpp"
 #include <boost/logic/tribool.hpp>
@@ -42,6 +44,7 @@ see LICENSE file.
 #include "libtorrent/torrent_handle.hpp"
 #include "libtorrent/entry.hpp"
 #include "libtorrent/torrent_info.hpp"
+#include "libtorrent/add_torrent_params.hpp"
 #include "libtorrent/socket.hpp"
 #include "libtorrent/address.hpp"
 #include "libtorrent/aux_/peer_list.hpp"
@@ -819,6 +822,11 @@ namespace libtorrent::aux {
 		// outside the ABI; it exists because url_seeds() only exposes URLs and
 		// cannot tell a subset seed from a full one.
 		std::map<std::string, std::string> ns_web_seed_masks() const;
+
+		// Nodestone: the ns_paths mapping of every web seed, keyed by URL,
+		// for tests. An empty string value is a valid mapping (the file is
+		// served at the base URL itself).
+		std::map<std::string, std::map<int, std::string>> ns_web_seed_paths() const;
 
 		bool free_upload_slots() const
 		{ return m_num_uploads < m_max_uploads; }
@@ -1679,6 +1687,12 @@ namespace libtorrent::aux {
 		// add_torrent_params struct are needed later in the torrent object's life
 		// cycle, and not in the constructor. So we need to save it here
 		std::unique_ptr<add_torrent_params> m_add_torrent_params;
+
+		// Nodestone: prepared external mirror mounts from
+		// add_torrent_params::web_seed_mirrors. Kept separately because
+		// m_add_torrent_params may be reset (no_verify_files or metadata
+		// arriving later) before add_ns_web_seeds() runs.
+		std::map<std::string, std::vector<web_seed_mirror_mount>> m_ns_external_mirrors;
 
 		// if the torrent is started without metadata, it may
 		// still be given a name until the metadata is received

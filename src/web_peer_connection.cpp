@@ -552,9 +552,31 @@ void web_peer_connection::write_request(peer_request const& r)
 				// with a '/' for multi-file torrents, which is exactly the
 				// separator needed here. The path is already percent-encoded,
 				// so it must not be escaped again.
-				if (!using_proxy)
-					request += m_path;
-				request += ns_path->second;
+				//
+				// An empty relative path is the mount's empty tail: the file
+				// lives at the base URL itself, without the trailing '/'
+				// separator that ensure_trailing_slash() added. For a direct
+				// origin-form request the root path "/" is kept.
+				if (ns_path->second.empty())
+				{
+					if (using_proxy)
+					{
+						if (!request.empty() && request.back() == '/')
+							request.pop_back();
+					}
+					else
+					{
+						request += m_path;
+						if (m_path.size() > 1 && request.back() == '/')
+							request.pop_back();
+					}
+				}
+				else
+				{
+					if (!using_proxy)
+						request += m_path;
+					request += ns_path->second;
+				}
 			}
 			else if (redirection != m_web->redirects.end())
 			{

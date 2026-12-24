@@ -24,6 +24,7 @@ see LICENSE file.
 #include "libtorrent/aux_/parse_url.hpp"
 #include "libtorrent/aux_/proxy_settings.hpp"
 #include "libtorrent/bencode.hpp"
+#include "libtorrent/bdecode.hpp"
 #include "libtorrent/create_torrent.hpp"
 #include "libtorrent/entry.hpp"
 #include "libtorrent/error_code.hpp"
@@ -289,6 +290,29 @@ namespace {
 		return ses.add_torrent(p);
 	}
 
+	// Same as ns_add(), but also supplies a prepared external
+	// "web_seed_mirrors" table (the add_torrent_params field the SDK core
+	// fills from the signed manifest).
+	torrent_handle ns_add_mirrors(session& ses
+		, std::shared_ptr<torrent_info const> const& ti
+		, std::map<std::string, std::vector<web_seed_mirror_mount>> const& mirrors
+		, std::vector<std::string> const& url_seeds = {})
+	{
+		add_torrent_params p;
+#if TORRENT_ABI_VERSION < 4
+		p.ti = std::const_pointer_cast<torrent_info>(ti);
+#else
+		p.ti = ti;
+#endif
+		p.save_path = ".";
+		p.flags &= ~torrent_flags::auto_managed;
+		p.flags |= torrent_flags::paused;
+		p.flags |= torrent_flags::no_verify_files;
+		for (auto const& u : url_seeds) p.url_seeds.push_back(u);
+		p.web_seed_mirrors = mirrors;
+		return ses.add_torrent(p);
+	}
+
 	// Returns the have_files mask of every web seed the torrent holds, keyed by
 	// URL: "" for the empty mask (which *means* "has every file"), otherwise one
 	// character per file (1 = marked, 0 = not).
@@ -314,6 +338,62 @@ namespace {
 			std::this_thread::sleep_for(std::chrono::milliseconds(10));
 		TEST_CHECK(done->load());
 		return *out;
+	}
+
+	// Returns the ns_paths mapping of every web seed, keyed by URL and then
+	// by file index. An empty string is a real mapping (the file is served at
+	// the base URL itself).
+	std::map<std::string, std::map<int, std::string>> ns_seed_paths(
+		session& ses, torrent_handle const& h)
+	{
+		auto const t = h.native_handle();
+		if (!t) return {};
+		auto const out = std::make_shared<std::map<std::string, std::map<int, std::string>>>();
+		auto const done = std::make_shared<std::atomic<bool>>(false);
+		post(ses.native_handle()->get_context(), [t, out, done] {
+			*out = t->ns_web_seed_paths();
+			*done = true;
+		});
+		for (int i = 0; i < 200 && !*done; ++i)
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		TEST_CHECK(done->load());
+		return *out;
+	}
+
+	void ns_print_paths(std::map<std::string, std::map<int, std::string>> const& paths)
+	{
+		for (auto const& [url, files] : paths)
+		{
+			std::printf("  seed: %s\n", url.c_str());
+			for (auto const& [file, path] : files)
+				std::printf("    [%d] '%s'\n", file, path.c_str());
+		}
+	}
+
+	// File indices of the real (non-pad) files in order, matching the dense
+	// ns_file_paths() array. Tiny v2 files are separated by pad files, so the
+	// ordinal in the fixture is usually not the file_index_t.
+	std::vector<int> ns_real_indices(torrent_info const& ti)
+	{
+		std::vector<int> out;
+		for (file_index_t const i : ti.layout().file_range())
+			if (!ti.layout().pad_file_at(i)) out.push_back(int(i));
+		return out;
+	}
+
+	// Expected have_files mask: '1' at every given real-file ordinal (and '0'
+	// at pad files).
+	std::string ns_make_mask(torrent_info const& ti, std::vector<int> const& real,
+		std::initializer_list<int> ordinals)
+	{
+		std::string mask(static_cast<std::size_t>(ti.layout().num_files()), '0');
+		for (int const ordinal : ordinals)
+		{
+			TEST_CHECK(ordinal >= 0 && std::size_t(ordinal) < real.size());
+			if (ordinal >= 0 && std::size_t(ordinal) < real.size())
+				mask[static_cast<std::size_t>(real[std::size_t(ordinal)])] = '1';
+		}
+		return mask;
 	}
 
 	void ns_print_seeds(std::set<std::string> const& seeds)
@@ -1018,4 +1098,346 @@ TORRENT_TEST(ns_no_proxy_is_a_string_setting_that_round_trips)
 
 	settings_pack const defaults;
 	TEST_CHECK(defaults.get_str(settings_pack::ns_no_proxy).empty());
+}
+
+// ---------------------------------------------------------------------------
+// Prepared external web_seed_mirrors table (add_torrent_params::
+// web_seed_mirrors): the SDK core expands ${VAR}, validates URLs and hands
+// the result to libtorrent. These tests pin the engine-side matching and
+// precedence semantics.
+// ---------------------------------------------------------------------------
+
+TORRENT_TEST(ns_external_mirrors_mount_matching)
+{
+	auto const bytes = ns_make_torrent("extmatch"
+		, {{"ORIGIN.Example/libs/com/a.jar", ns_blob('a', 100)}
+			, {"origin.example/libs/other/b.jar", ns_blob('b', 110)}
+			, {"origin.example/top-level.txt", ns_blob('c', 120)}
+			, {"origin.example/prefix/x.bin", ns_blob('d', 130)}
+			, {"origin.example/libsx/file.bin", ns_blob('e', 140)}
+			, {"origin.example/libs/z/keep.bin", ns_blob('f', 150)}
+			, {"origin.example/exact.bin", ns_blob('g', 160)}}
+		, {"https"}
+		// the external table is authoritative for origin.example, so this
+		// legacy mirror must be ignored for that host
+		, {{"origin.example", {"http://legacy.example/"}}});
+
+	std::map<std::string, std::vector<web_seed_mirror_mount>> const table{
+		{"ORIGIN.Example", {
+			// "libs" has no exact subpath match and is not a segment
+			// prefix, so it matches no file
+			{"libs", {"https://m-short.example"}},
+			// "libs/" is a prefix only at a segment boundary
+			{"libs/", {"https://m-libs.example/a"
+				, "https://bad.example/trailing/"
+				, "https://user:pw@bad.example/u"
+				, "https://bad.example/q?x=1"
+				, "https://bad.example/#frag"
+				, "https://bad.example/${HOST}"
+				, "ftp://bad.example/f"
+				, "not-a-url"}},
+			{"libs/com/", {"https://m-com.example"}},
+			{"libs/other/b.jar", {"https://m-exact.example/base"}},
+			// full-path (exact) mount
+			{"exact.bin", {"https://m-eq.example"}},
+			// invalid patterns never match, but do not invalidate the host
+			{"/abs/", {"https://m-invalidfrom.example"}},
+			{"", {"https://m-all.example/root", "https://m-all2.example"}}
+		}}
+	};
+
+	auto const ti = ns_parse(bytes);
+	if (!ti) return;
+	std::vector<int> const idx = ns_real_indices(*ti);
+	TEST_EQUAL(int(idx.size()), 7);
+	if (idx.size() != 7) return;
+
+	session ses(settings());
+	torrent_handle const h = ns_add_mirrors(ses, ti, table);
+
+	std::set<std::string> const expected{
+		"https://origin.example/",
+		"https://m-all.example/root/",
+		"https://m-all2.example/",
+		"https://m-libs.example/a/",
+		"https://m-com.example/",
+		"https://m-exact.example/base/",
+		"https://m-eq.example/",
+	};
+	auto const got = h.url_seeds();
+	TEST_CHECK(got == expected);
+	if (got != expected) ns_print_seeds(got);
+
+	std::map<std::string, std::map<int, std::string>> expected_paths;
+	std::map<int, std::string> const all{
+		{idx[0], "libs/com/a.jar"},
+		{idx[1], "exact.bin"},
+		{idx[2], "libs/other/b.jar"},
+		{idx[3], "libs/z/keep.bin"},
+		{idx[4], "libsx/file.bin"},
+		{idx[5], "prefix/x.bin"},
+		{idx[6], "top-level.txt"},
+	};
+	expected_paths["https://origin.example/"] = all;
+	// only files with no more specific mount use the empty-prefix mounts
+	std::map<int, std::string> const fallback{
+		{idx[4], "libsx/file.bin"},
+		{idx[5], "prefix/x.bin"},
+		{idx[6], "top-level.txt"},
+	};
+	expected_paths["https://m-all.example/root/"] = fallback;
+	expected_paths["https://m-all2.example/"] = fallback;
+	expected_paths["https://m-libs.example/a/"] = {{idx[3], "z/keep.bin"}};
+	expected_paths["https://m-com.example/"] = {{idx[0], "a.jar"}};
+	// exact-prefix / full-mount-tail hits leave an empty relative path
+	expected_paths["https://m-exact.example/base/"] = {{idx[2], ""}};
+	expected_paths["https://m-eq.example/"] = {{idx[1], ""}};
+
+	auto const paths = ns_seed_paths(ses, h);
+	TEST_CHECK(paths == expected_paths);
+	if (paths != expected_paths) ns_print_paths(paths);
+
+	std::map<std::string, std::string> expected_masks{
+		{"https://origin.example/", ns_make_mask(*ti, idx, {0, 1, 2, 3, 4, 5, 6})},
+		{"https://m-all.example/root/", ns_make_mask(*ti, idx, {4, 5, 6})},
+		{"https://m-all2.example/", ns_make_mask(*ti, idx, {4, 5, 6})},
+		{"https://m-libs.example/a/", ns_make_mask(*ti, idx, {3})},
+		{"https://m-com.example/", ns_make_mask(*ti, idx, {0})},
+		{"https://m-exact.example/base/", ns_make_mask(*ti, idx, {2})},
+		{"https://m-eq.example/", ns_make_mask(*ti, idx, {1})},
+	};
+	auto const masks = ns_have_files(ses, h);
+	TEST_CHECK(masks == expected_masks);
+}
+
+TORRENT_TEST(ns_external_mirrors_presence_suppresses_legacy_fallback)
+{
+	auto const bytes = ns_make_torrent("extfallback"
+		, {{"legacy.example/a.bin", ns_blob('h', 100)}
+			, {"override.example/b.bin", ns_blob('i', 110)}
+			, {"dup.example/c.bin", ns_blob('j', 120)}
+			, {"invalid.example/d.bin", ns_blob('k', 130)}}
+		, {"https"}
+		, {{"legacy.example", {"http://legacy-mirror.example/"
+				, "http://legacy-bad.example/?x=1"
+				, "ftp://legacy-bad.example"
+				, "http://user@legacy-bad.example/"}}
+			, {"override.example", {"http://legacy-override.example/"}}
+			, {"dup.example", {"http://legacy-dup.example/"}}
+			, {"invalid.example", {"http://legacy-invalid.example/"}}});
+
+	std::map<std::string, std::vector<web_seed_mirror_mount>> const table{
+		// present with an empty mount list: no mirrors, no legacy fallback
+		{"override.example", {}},
+		// duplicate `from` invalidates the whole host list
+		{"dup.example", {{"a", {"https://dup-a.example"}}
+			, {"a", {"https://dup-b.example"}}}},
+		// present with only invalid bases: no mirrors, no legacy fallback
+		{"invalid.example", {{"", {"https://trailing.example/"
+			, "ftp://bad.example"
+			, "https://query.example/?x=1"
+			, "https://frag.example/#f"
+			, "https://user:pw@bad.example/u"}}}},
+	};
+
+	session ses(settings());
+	torrent_handle const h = ns_add_mirrors(ses, ns_parse(bytes), table);
+	std::set<std::string> const expected{
+		"https://legacy.example/",
+		"http://legacy-mirror.example/",
+		"https://override.example/",
+		"https://dup.example/",
+		"https://invalid.example/",
+	};
+	auto const got = h.url_seeds();
+	TEST_CHECK(got == expected);
+	if (got != expected) ns_print_seeds(got);
+}
+
+TORRENT_TEST(ns_external_mirrors_activate_plain_file_tree_torrent)
+{
+	// The manifest table alone (without ns-schemes/ns-mirrors) activates
+	// Nodestone delivery; the default scheme is https.
+	auto const bytes = ns_make_plain_torrent("extplain"
+		, {{"origin.example/a/file.bin", ns_blob('l', 100)}});
+	auto const ti = ns_parse(bytes);
+	if (!ti) return;
+	TEST_CHECK(!ti->has_ns_metadata());
+
+	std::map<std::string, std::vector<web_seed_mirror_mount>> const table{
+		{"origin.example", {{"", {"https://mirror.example/root"}}}}
+	};
+	session ses(settings());
+	torrent_handle const h = ns_add_mirrors(ses, ti, table);
+
+	std::set<std::string> const expected{
+		"https://origin.example/",
+		"https://mirror.example/root/",
+	};
+	auto const got = h.url_seeds();
+	TEST_CHECK(got == expected);
+	if (got != expected) ns_print_seeds(got);
+}
+
+TORRENT_TEST(ns_external_mirrors_collision_with_origin_base)
+{
+	// The mount's mirror base equals the origin base, but the prefix strips
+	// "releases/" from the request path. One seed cannot carry two ns_paths
+	// entries for the same file, so the alternate URL gets its own exact seed.
+	auto const bytes = ns_make_torrent("extcollision"
+		, {{"origin.example/releases/app.bin", ns_blob('m', 100)}}
+		, {"https"}, {});
+	auto const ti = ns_parse(bytes);
+	if (!ti) return;
+	std::vector<int> const idx = ns_real_indices(*ti);
+	TEST_EQUAL(int(idx.size()), 1);
+	if (idx.size() != 1) return;
+
+	std::map<std::string, std::vector<web_seed_mirror_mount>> const table{
+		{"origin.example", {{"releases/", {"https://origin.example"}}}}
+	};
+	session ses(settings());
+	torrent_handle const h = ns_add_mirrors(ses, ti, table);
+
+	std::set<std::string> const expected{
+		"https://origin.example/",
+		"https://origin.example/app.bin",
+	};
+	auto const got = h.url_seeds();
+	TEST_CHECK(got == expected);
+	if (got != expected) ns_print_seeds(got);
+
+	std::map<std::string, std::map<int, std::string>> expected_paths{
+		{"https://origin.example/", {{idx[0], "releases/app.bin"}}},
+		{"https://origin.example/app.bin", {{idx[0], ""}}},
+	};
+	auto const paths = ns_seed_paths(ses, h);
+	TEST_CHECK(paths == expected_paths);
+	if (paths != expected_paths) ns_print_paths(paths);
+
+	std::map<std::string, std::string> expected_masks{
+		{"https://origin.example/", ns_make_mask(*ti, idx, {0})},
+		{"https://origin.example/app.bin", ns_make_mask(*ti, idx, {0})},
+	};
+	TEST_CHECK(ns_have_files(ses, h) == expected_masks);
+}
+
+TORRENT_TEST(ns_external_mirrors_dedupe_identical_url)
+{
+	// Same base as origin and same tail: the full URL is identical, so no
+	// second seed is created.
+	auto const bytes = ns_make_torrent("extdedupe"
+		, {{"origin.example/x.bin", ns_blob('n', 100)}}, {"https"}, {});
+	auto const ti = ns_parse(bytes);
+	if (!ti) return;
+	std::vector<int> const idx = ns_real_indices(*ti);
+	TEST_EQUAL(int(idx.size()), 1);
+	if (idx.size() != 1) return;
+
+	std::map<std::string, std::vector<web_seed_mirror_mount>> const table{
+		{"origin.example", {{"", {"https://origin.example"}}}}
+	};
+	session ses(settings());
+	torrent_handle const h = ns_add_mirrors(ses, ti, table);
+
+	std::set<std::string> const expected{"https://origin.example/"};
+	auto const got = h.url_seeds();
+	TEST_CHECK(got == expected);
+	if (got != expected) ns_print_seeds(got);
+	std::map<std::string, std::map<int, std::string>> const expected_paths{
+		{"https://origin.example/", {{idx[0], "x.bin"}}}};
+	TEST_CHECK(ns_seed_paths(ses, h) == expected_paths);
+}
+
+TORRENT_TEST(ns_external_mirrors_ncp_url_encoding)
+{
+	// NCP encodes each path element keeping "-._~!*()" and alnum literal and
+	// percent-encodes everything else with uppercase hex. Mount prefixes are
+	// matched against the encoded subpath.
+	auto const bytes = ns_make_torrent("encoding"
+		, {{"origin.example/dir with space/!weird(1)~%\xC3\xA9.bin", ns_blob('o', 100)}}
+		, {"https"}, {});
+	auto const ti = ns_parse(bytes);
+	if (!ti) return;
+	std::vector<int> const idx = ns_real_indices(*ti);
+	TEST_EQUAL(int(idx.size()), 1);
+	if (idx.size() != 1) return;
+
+	std::string const encoded = "dir%20with%20space/!weird(1)~%25%C3%A9.bin";
+	std::map<std::string, std::vector<web_seed_mirror_mount>> const table{
+		{"origin.example", {{"dir%20with%20space/", {"https://mirror.example/base"}}}}
+	};
+	session ses(settings());
+	torrent_handle const h = ns_add_mirrors(ses, ti, table);
+
+	std::set<std::string> const expected{
+		"https://origin.example/",
+		"https://mirror.example/base/",
+	};
+	auto const got = h.url_seeds();
+	TEST_CHECK(got == expected);
+	if (got != expected) ns_print_seeds(got);
+
+	std::map<std::string, std::map<int, std::string>> const expected_paths{
+		{"https://origin.example/", {{idx[0], encoded}}},
+		{"https://mirror.example/base/", {{idx[0], "!weird(1)~%25%C3%A9.bin"}}},
+	};
+	auto const paths = ns_seed_paths(ses, h);
+	TEST_CHECK(paths == expected_paths);
+	if (paths != expected_paths) ns_print_paths(paths);
+}
+
+TORRENT_TEST(ns_external_mirrors_respect_source_filter)
+{
+	auto const bytes = ns_make_torrent("extfilter"
+		, {{"origin.example/a/file.bin", ns_blob('p', 100)}}, {"https"}, {});
+	std::map<std::string, std::vector<web_seed_mirror_mount>> const table{
+		{"origin.example", {{"", {"https://mirror.example/root"}}}}
+	};
+
+	{
+		session ses(ns_settings(1));
+		torrent_handle const h = ns_add_mirrors(ses, ns_parse(bytes), table);
+		std::set<std::string> const expected{"https://mirror.example/root/"};
+		TEST_CHECK(h.url_seeds() == expected);
+	}
+	{
+		session ses(ns_settings(2));
+		torrent_handle const h = ns_add_mirrors(ses, ns_parse(bytes), table);
+		std::set<std::string> const expected{"https://origin.example/"};
+		TEST_CHECK(h.url_seeds() == expected);
+	}
+}
+
+TORRENT_TEST(ns_url_list_ignored_for_nodestone)
+{
+	auto bytes = ns_make_torrent("urllist"
+		, {{"origin.example/a/file.bin", ns_blob('q', 100)}}, {"https"}, {});
+	error_code ec;
+	entry torrent = bdecode(span<char const>(bytes.data(), int(bytes.size())), ec);
+	TEST_CHECK(!ec);
+	torrent["url-list"] = "http://bootstrap.example/";
+	bytes = bencode(torrent);
+
+	auto const ti = ns_parse(bytes);
+	if (!ti) return;
+	session ses(settings());
+	torrent_handle const h = ns_add(ses, ti);
+	std::set<std::string> const expected{"https://origin.example/"};
+	TEST_CHECK(h.url_seeds() == expected);
+	if (h.url_seeds() != expected) ns_print_seeds(h.url_seeds());
+
+	// a plain (non-Nodestone) torrent still honours url-list
+	auto plain = ns_make_plain_torrent("urllistplain"
+		, {{"origin.example/a/file.bin", ns_blob('r', 100)}});
+	entry plain_torrent = bdecode(span<char const>(plain.data(), int(plain.size())), ec);
+	TEST_CHECK(!ec);
+	plain_torrent["url-list"] = "http://bootstrap.example/";
+	plain = bencode(plain_torrent);
+	add_torrent_params const atp = load_torrent_buffer(
+		span<char const>(plain.data(), int(plain.size())), ec, load_torrent_limits{});
+	TEST_CHECK(!ec);
+	TEST_EQUAL(int(atp.url_seeds.size()), 1);
+	if (atp.url_seeds.size() == 1)
+		TEST_EQUAL(atp.url_seeds[0], "http://bootstrap.example/");
 }

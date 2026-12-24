@@ -297,9 +297,12 @@ namespace aux {
 			out.creation_date = std::time_t(cd);
 		}
 
-		// if there are any url-seeds, extract them
+		// if there are any url-seeds, extract them. Nodestone (NCP) torrents
+		// ignore the top-level url-list: their web seeds are derived from the
+		// file tree plus ns-schemes/mirrors at add-torrent time.
 		bdecode_node const url_seeds = torrent_file.dict_find("url-list");
-		if (url_seeds && url_seeds.type() == bdecode_node::string_t
+		if (!ti->has_ns_metadata() && url_seeds
+			&& url_seeds.type() == bdecode_node::string_t
 			&& url_seeds.string_length() > 0)
 		{
 			std::string url = maybe_url_encode(url_seeds.string_value());
@@ -307,7 +310,8 @@ namespace aux {
 				aux::ensure_trailing_slash(url);
 			out.url_seeds.push_back(std::move(url));
 		}
-		else if (url_seeds && url_seeds.type() == bdecode_node::list_t)
+		else if (!ti->has_ns_metadata() && url_seeds
+			&& url_seeds.type() == bdecode_node::list_t)
 		{
 			// only add a URL once
 			std::set<string_view> unique;

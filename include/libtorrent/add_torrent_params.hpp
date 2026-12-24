@@ -37,6 +37,21 @@ namespace libtorrent {
 
 TORRENT_VERSION_NAMESPACE_3
 
+	// Nodestone (NCP) external web-seed mirror mount table entry.
+	//
+	// `from` is the literal prefix compared against a file's NCP-URL encoded
+	// subpath (without the leading origin host). An empty `from` matches every
+	// file below the host. `to` contains already expanded and validated
+	// absolute http(s) mirror base URLs: no userinfo, query or fragment, and
+	// no trailing '/'. Variable expansion (${VAR}) and schema validation are
+	// the SDK core's responsibility; libtorrent only consumes the prepared
+	// values.
+	struct web_seed_mirror_mount
+	{
+		std::string from;
+		std::vector<std::string> to;
+	};
+
 	// The add_torrent_params contains all the information in a .torrent file
 	// along with all information necessary to add that torrent to a session.
 	// The key fields when adding a torrent are:
@@ -299,6 +314,17 @@ TORRENT_VERSION_NAMESPACE_3
 		std::vector<std::string> http_seeds;
 #endif
 		std::vector<std::string> url_seeds;
+
+		// Nodestone (NCP) external mirror mount table prepared from the signed
+		// manifest's "web_seed_mirrors" field. Keys are normalized origin hosts
+		// (`host` or `host:port`) as they appear in the file tree's first level.
+		//
+		// Presence of a key is significant: a host present in the map with an
+		// empty mount list (or with an invalid mount list) produces no mirror
+		// URLs and suppresses the legacy info["ns-mirrors"] fallback for that
+		// host. A host absent from the map falls back to the legacy metadata
+		// when the torrent carries it.
+		std::map<std::string, std::vector<web_seed_mirror_mount>> web_seed_mirrors;
 
 		// peers to add to the torrent, to be tried to be connected to as
 		// bittorrent peers.

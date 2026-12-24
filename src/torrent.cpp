@@ -475,6 +475,7 @@ aux::vector<download_priority_t, piece_index_t> file_to_piece_prio(
 		}
 
 		// TODO: 3 we could probably get away with just saving a few fields here
+		m_ns_external_mirrors = p.web_seed_mirrors;
 		m_add_torrent_params = std::make_unique<add_torrent_params>(std::move(p));
 
 		// seed m_active_timer/m_seeding_timer/m_finished_timer's live state
@@ -10606,23 +10607,199 @@ namespace {
 			return s;
 		}
 
-		// builds the percent-encoded path of a file, relative to its origin
-		// host, from its raw file tree path elements. The first element (the
-		// host) is skipped.
-		std::string ns_escape_subpath(std::vector<std::string> const& segments)
+		// Nodestone (NCP) URL path encoding. Within one file tree path
+		// element, alphanumerics and "-._~!*()" are kept literally and every
+		// other byte is percent-encoded with uppercase hex digits. This is
+		// narrower than RFC 3986's unreserved set: '!' '*' '(' ')' stay
+		// literal, and libtorrent's escape_path() (which also uses lowercase
+		// hex) cannot be substituted.
+		bool ns_url_path_char(unsigned char const c)
 		{
+			return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+				|| (c >= '0' && c <= '9')
+				|| c == '-' || c == '.' || c == '_' || c == '~'
+				|| c == '!' || c == '*' || c == '(' || c == ')';
+		}
+
+		std::string ns_encode_subpath(std::vector<std::string> const& segments)
+		{
+			static char const hex[] = "0123456789ABCDEF";
 			std::string out;
 			for (std::size_t i = 1; i < segments.size(); ++i)
 			{
 				if (!out.empty()) out += '/';
-				// the file tree stores percent-decoded elements; escape_path()
-				// re-encodes everything outside RFC 3986's unreserved set and
-				// leaves '/' alone, which is exactly what is needed for a
-				// single path element.
-				out += lt::escape_path(segments[i]);
+				for (char const ch : segments[i])
+				{
+					unsigned char const c = static_cast<unsigned char>(ch);
+					if (ns_url_path_char(c))
+					{
+						out += char(c);
+					}
+					else
+					{
+						out += '%';
+						out += hex[c >> 4];
+						out += hex[c & 0xf];
+					}
+				}
 			}
 			return out;
 		}
+
+		bool ns_valid_hostname(string_view const host)
+		{
+			if (host.empty()) return false;
+			for (char const ch : host)
+			{
+				unsigned char const c = static_cast<unsigned char>(ch);
+				if (c <= 0x20 || c == 0x7f || c == '/' || c == '?' || c == '#'
+					|| c == '@' || c == '[' || c == ']' || c == '\\' || c == ':')
+					return false;
+			}
+			return true;
+		}
+
+		bool ns_valid_port(string_view const port)
+		{
+			if (port.empty()) return false;
+			unsigned long value = 0;
+			for (char const ch : port)
+			{
+				if (ch < '0' || ch > '9') return false;
+				value = value * 10 + unsigned(ch - '0');
+				if (value > 65535) return false;
+			}
+			return true;
+		}
+
+		// validates the authority of an absolute URL: no userinfo, a host or
+		// bracketed IPv6 literal and an optional numeric port.
+		bool ns_valid_authority(string_view const authority)
+		{
+			if (authority.empty()) return false;
+			if (authority.front() == '[')
+			{
+				std::size_t const close = authority.find(']');
+				if (close == string_view::npos || close == 1) return false;
+				for (char const ch : authority.substr(1, close - 1))
+				{
+					bool const ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')
+						|| (ch >= 'A' && ch <= 'F') || ch == ':' || ch == '.';
+					if (!ok) return false;
+				}
+				string_view const rest = authority.substr(close + 1);
+				if (rest.empty()) return true;
+				if (rest.front() != ':') return false;
+				return ns_valid_port(rest.substr(1));
+			}
+
+			std::size_t const colon = authority.find(':');
+			if (colon == string_view::npos)
+				return ns_valid_hostname(authority);
+			string_view const port = authority.substr(colon + 1);
+			if (port.find(':') != string_view::npos) return false;
+			return ns_valid_hostname(authority.substr(0, colon)) && ns_valid_port(port);
+		}
+
+		// checks the subset of absolute http(s) URL shape the NCP mirror
+		// tables guarantee: no userinfo, no query, no fragment, no control
+		// characters or spaces. `allow_trailing_slash` is used only while
+		// normalizing legacy mirror prefixes, which are permitted to end in
+		// one or more '/'.
+		bool ns_valid_http_url(string_view const url, bool const allow_trailing_slash)
+		{
+			std::size_t const scheme_end = url.find("://");
+			if (scheme_end == string_view::npos) return false;
+			string_view const scheme = url.substr(0, scheme_end);
+			bool scheme_ok = scheme.size() == 4 || scheme.size() == 5;
+			if (scheme_ok)
+			{
+				for (std::size_t i = 0; i < scheme.size(); ++i)
+				{
+					char const ch = scheme[i];
+					char const c = (ch >= 'A' && ch <= 'Z')
+						? char(ch - 'A' + 'a') : ch;
+					bool allowed = false;
+					if (i == 0) allowed = (c == 'h');
+					else if (i == 1) allowed = (c == 't');
+					else if (i == 2) allowed = (c == 't');
+					else if (i == 3) allowed = (c == 'p');
+					else allowed = (c == 's');
+					if (!allowed) { scheme_ok = false; break; }
+				}
+			}
+			if (!scheme_ok) return false;
+
+			string_view const rest = url.substr(scheme_end + 3);
+			if (rest.empty()) return false;
+			for (char const ch : rest)
+			{
+				unsigned char const c = static_cast<unsigned char>(ch);
+				if (c <= 0x20 || c == 0x7f || c == '?' || c == '#' || c == '\\')
+					return false;
+			}
+			if (!allow_trailing_slash && rest.back() == '/') return false;
+			if (rest.find("${") != string_view::npos) return false;
+
+			std::size_t const path_start = rest.find('/');
+			return ns_valid_authority(rest.substr(0, path_start));
+		}
+
+		// "/"-separated relative path with no empty, "." or ".." segments.
+		bool ns_valid_relative_path(std::string const& path)
+		{
+			std::size_t start = 0;
+			while (true)
+			{
+				std::size_t const slash = path.find('/', start);
+				std::size_t const end = slash == std::string::npos ? path.size() : slash;
+				if (end == start) return false;
+				string_view const segment(path.data() + start, end - start);
+				if (segment == "." || segment == "..") return false;
+				if (slash == std::string::npos) break;
+				start = slash + 1;
+			}
+			return true;
+		}
+
+		// A mount `from` may be empty (matches every subpath), a relative
+		// path, or such a path with one trailing '/'. Anything else is an
+		// invalid pattern that simply never matches; it does not invalidate
+		// the host's other mounts.
+		bool ns_mount_from_valid(std::string const& from)
+		{
+			if (from.empty()) return true;
+			if (from.front() == '/') return false;
+			std::string body = from;
+			if (body.back() == '/')
+			{
+				body.pop_back();
+				if (body.empty()) return false;
+			}
+			return ns_valid_relative_path(body);
+		}
+
+		bool ns_mount_from_matches(std::string const& from, std::string const& subpath)
+		{
+			if (from.empty()) return true;
+			if (!ns_mount_from_valid(from)) return false;
+			if (from == subpath) return true;
+			if (from.back() != '/') return false;
+			return subpath.size() > from.size()
+				&& subpath.compare(0, from.size(), from) == 0;
+		}
+
+		struct ns_mirror_mount
+		{
+			std::string from;
+			std::vector<std::string> to;
+		};
+
+		struct ns_mirror_host
+		{
+			bool valid = true;
+			std::vector<ns_mirror_mount> mounts;
+		};
 	} // anonymous namespace
 
 	// Nodestone (NCP) extension.
@@ -10645,7 +10822,12 @@ namespace {
 		TORRENT_ASSERT(is_single_thread());
 
 		if (!m_torrent_file || !m_torrent_file->is_valid()) return;
-		if (!m_torrent_file->has_ns_metadata()) return;
+		// The SDK core may supply a prepared external mirror mount table even
+		// when the torrent's info dictionary carries no Nodestone keys (for
+		// example when only the manifest's web_seed_mirrors applies). Either
+		// source activates Nodestone delivery; plain torrents stay inert.
+		bool const has_external_table = !m_ns_external_mirrors.empty();
+		if (!m_torrent_file->has_ns_metadata() && !has_external_table) return;
 
 		file_storage const& fs = m_torrent_file->layout();
 		auto const& file_paths = m_torrent_file->ns_file_paths();
@@ -10680,10 +10862,67 @@ namespace {
 			std::vector<std::string>& out = mirror_prefixes[host];
 			for (auto const& raw : raw_prefixes)
 			{
-				std::string const prefix = ns_normalize_prefix(raw);
-				if (prefix.empty()) continue;
+				std::string prefix = ns_normalize_prefix(raw);
+				// legacy prefixes are used as base URLs when building web
+				// seed URLs, so only absolute http(s) prefixes without
+				// query/fragment/userinfo are accepted.
+				if (!ns_valid_http_url(prefix, true)) continue;
+				while (!prefix.empty() && prefix.back() == '/')
+					prefix.pop_back();
+				if (!ns_valid_http_url(prefix, false)) continue;
 				if (std::find(out.begin(), out.end(), prefix) != out.end()) continue;
 				out.push_back(prefix);
+			}
+		}
+
+		// Prepared external mirror mount table. A host key present in the
+		// table is authoritative for that host, even when its mount list is
+		// empty or invalid: it then produces no mirror URLs and the legacy
+		// ns-mirrors fallback is suppressed. A host absent from the table
+		// may still use the legacy prefixes above.
+		std::map<std::string, ns_mirror_host> external_hosts;
+		if (!m_ns_external_mirrors.empty())
+		{
+			for (auto const& [raw_host, raw_mounts] : m_ns_external_mirrors)
+			{
+				std::string const host = ns_normalize_host(raw_host);
+				if (host.empty()) continue;
+				// duplicate keys after normalization: treat the host as
+				// invalid rather than silently merging two tables.
+				if (external_hosts.find(host) != external_hosts.end())
+				{
+					external_hosts[host].valid = false;
+					external_hosts[host].mounts.clear();
+					continue;
+				}
+
+				ns_mirror_host prepared;
+				std::set<std::string> seen_from;
+				for (auto const& raw_mount : raw_mounts)
+				{
+					// duplicate `from` values (including two omitted ones)
+					// invalidate the whole host list.
+					if (!seen_from.insert(raw_mount.from).second)
+					{
+						prepared.valid = false;
+						prepared.mounts.clear();
+						break;
+					}
+					ns_mirror_mount mount;
+					mount.from = raw_mount.from;
+					for (auto const& raw_base : raw_mount.to)
+					{
+						// expanded and validated by the caller; validate
+						// defensively and drop invalid bases individually.
+						if (!ns_valid_http_url(raw_base, false)) continue;
+						if (std::find(mount.to.begin(), mount.to.end(), raw_base)
+							!= mount.to.end())
+							continue;
+						mount.to.push_back(raw_base);
+					}
+					prepared.mounts.push_back(std::move(mount));
+				}
+				external_hosts.emplace(host, std::move(prepared));
 			}
 		}
 
@@ -10701,10 +10940,58 @@ namespace {
 		// caller already supplied). Only those may have their have_files set.
 		std::set<std::string> ns_owned_seeds;
 
+		// canonical full URLs already attached to the file being processed
+		// (used to deduplicate origin and mirror URLs).
+		std::set<std::string> file_urls;
+
+		// registers one exact full-URL web seed for `file`. This is the
+		// fallback for the rare case where the same base URL must serve two
+		// different relative paths of one file (for example a mirror base
+		// that equals the origin base while a mount prefix is non-empty): a
+		// single ns_paths entry per (base, file) cannot express both, so the
+		// alternate URL is its own seed with an empty relative path.
+		auto const attach_exact = [&](std::string const& full_url, file_index_t const file)
+		{
+			if (full_url.empty()) return;
+			std::size_t const seeds_before = m_web_seeds.size();
+			web_seed_t* web = add_web_seed(full_url, {}, {}, ephemeral);
+			if (web == nullptr) return;
+			if (m_web_seeds.size() != seeds_before)
+			{
+				ns_owned_seeds.insert(full_url);
+				web->ns_lane_group = full_url;
+				web->ns_lane = 0;
+			}
+			if (ns_owned_seeds.count(full_url) == 0) return;
+			web->ns_paths[file] = std::string();
+			if (web->have_files.empty())
+				web->have_files.resize(fs.num_files(), false);
+			if (!web->have_files.get_bit(file))
+			{
+				web->have_files.set_bit(file);
+				++num_added;
+			}
+		};
+
 		// registers (or finds) one web seed and restricts it to `file`.
 		auto const attach = [&](std::string const& base, file_index_t const file
 			, std::string const& rel_path)
 		{
+			// base ends in '/'. The full URL of this file on this seed omits
+			// the trailing slash when the relative path is empty.
+			std::string full_url = base;
+			if (rel_path.empty())
+			{
+				if (!full_url.empty() && full_url.back() == '/')
+					full_url.pop_back();
+			}
+			else
+			{
+				full_url += rel_path;
+			}
+			// identical URLs are only attached once per file.
+			if (!file_urls.insert(full_url).second) return;
+
 			// A web seed the caller already supplied at this exact URL comes
 			// back from add_web_seed() as-is, and an *empty* have_files has a
 			// special meaning: "this seed has every file" (see
@@ -10733,6 +11020,16 @@ namespace {
 
 			if (ns_owned_seeds.count(base) != 0)
 			{
+				auto const mapped = web->ns_paths.find(file);
+				if (mapped != web->ns_paths.end() && mapped->second != rel_path)
+				{
+					// This base already serves the file at another path:
+					// register the full URL as an exact seed instead.
+					attach_exact(full_url, file);
+					return;
+				}
+				if (mapped == web->ns_paths.end())
+					web->ns_paths[file] = rel_path;
 				if (web->have_files.empty())
 					web->have_files.resize(fs.num_files(), false);
 				if (!web->have_files.get_bit(file))
@@ -10741,9 +11038,12 @@ namespace {
 					++num_added;
 				}
 			}
-			// the path mapping applies either way: it is what makes the
-			// origin's URL layout reachable through this base URL.
-			web->ns_paths[file] = rel_path;
+			else
+			{
+				// the path mapping applies either way: it is what makes the
+				// origin's URL layout reachable through this base URL.
+				web->ns_paths[file] = rel_path;
+			}
 		};
 
 		// `ns_file_paths` is dense (one entry per non-pad file, in file order),
@@ -10755,13 +11055,14 @@ namespace {
 			if (ns_index >= file_paths.size()) break;
 			std::vector<std::string> const& segments = file_paths[ns_index];
 			++ns_index;
+			file_urls.clear();
 			// need at least a host and one path element
 			if (segments.size() < 2) continue;
 
 			std::string const host = ns_normalize_host(segments[0]);
 			if (host.empty()) continue;
 
-			std::string const subpath = ns_escape_subpath(segments);
+			std::string const subpath = ns_encode_subpath(segments);
 			if (subpath.empty()) continue;
 
 			// the origin server, once per configured scheme. Web seed URLs
@@ -10774,6 +11075,27 @@ namespace {
 			// and the mirrors for this host, if any. These are purely for
 			// acceleration; the origin above stays in the list.
 			if (!want_mirrors) continue;
+
+			// prepared external mount table takes precedence for hosts it
+			// names; only hosts absent from it fall back to legacy mirrors.
+			auto const external = external_hosts.find(host);
+			if (external != external_hosts.end())
+			{
+				if (!external->second.valid) continue;
+				ns_mirror_mount const* best = nullptr;
+				for (auto const& mount : external->second.mounts)
+				{
+					if (!ns_mount_from_matches(mount.from, subpath)) continue;
+					if (best == nullptr || mount.from.size() > best->from.size())
+						best = &mount;
+				}
+				if (best == nullptr) continue;
+				std::string const tail = subpath.substr(best->from.size());
+				for (auto const& base : best->to)
+					attach(base + "/", i, tail);
+				continue;
+			}
+
 			auto const mirrors = mirror_prefixes.find(host);
 			if (mirrors == mirror_prefixes.end()) continue;
 			for (auto const& prefix : mirrors->second)
@@ -12453,6 +12775,19 @@ namespace {
 			for (int i = 0; i < s.have_files.size(); ++i)
 				mask.push_back(s.have_files.get_bit(file_index_t{i}) ? '1' : '0');
 			ret[s.url] = mask;
+		}
+		return ret;
+	}
+
+	std::map<std::string, std::map<int, std::string>> torrent::ns_web_seed_paths() const
+	{
+		TORRENT_ASSERT(is_single_thread());
+		std::map<std::string, std::map<int, std::string>> ret;
+		for (auto const& s : m_web_seeds)
+		{
+			std::map<int, std::string>& paths = ret[s.url];
+			for (auto const& [file, path] : s.ns_paths)
+				paths[int(file)] = path;
 		}
 		return ret;
 	}
