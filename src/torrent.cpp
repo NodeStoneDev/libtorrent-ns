@@ -10950,7 +10950,8 @@ namespace {
 		// that equals the origin base while a mount prefix is non-empty): a
 		// single ns_paths entry per (base, file) cannot express both, so the
 		// alternate URL is its own seed with an empty relative path.
-		auto const attach_exact = [&](std::string const& full_url, file_index_t const file)
+		auto const attach_exact = [&](std::string const& full_url, file_index_t const file
+			, bool const is_origin)
 		{
 			if (full_url.empty()) return;
 			std::size_t const seeds_before = m_web_seeds.size();
@@ -10961,6 +10962,7 @@ namespace {
 				ns_owned_seeds.insert(full_url);
 				web->ns_lane_group = full_url;
 				web->ns_lane = 0;
+				web->ns_is_origin = is_origin;
 			}
 			if (ns_owned_seeds.count(full_url) == 0) return;
 			web->ns_paths[file] = std::string();
@@ -10975,7 +10977,7 @@ namespace {
 
 		// registers (or finds) one web seed and restricts it to `file`.
 		auto const attach = [&](std::string const& base, file_index_t const file
-			, std::string const& rel_path)
+			, std::string const& rel_path, bool const is_origin = false)
 		{
 			// base ends in '/'. The full URL of this file on this seed omits
 			// the trailing slash when the relative path is empty.
@@ -11016,6 +11018,7 @@ namespace {
 				// clones; primary entries created by callers are untouched.
 				web->ns_lane_group = base;
 				web->ns_lane = 0;
+				web->ns_is_origin = is_origin;
 			}
 
 			if (ns_owned_seeds.count(base) != 0)
@@ -11025,7 +11028,7 @@ namespace {
 				{
 					// This base already serves the file at another path:
 					// register the full URL as an exact seed instead.
-					attach_exact(full_url, file);
+					attach_exact(full_url, file, is_origin);
 					return;
 				}
 				if (mapped == web->ns_paths.end())
@@ -11070,7 +11073,7 @@ namespace {
 			// http/https schemes yields one seed per scheme.
 			if (want_origin)
 				for (auto const& scheme : schemes)
-					attach(scheme + "://" + host + "/", i, subpath);
+					attach(scheme + "://" + host + "/", i, subpath, true);
 
 			// and the mirrors for this host, if any. These are purely for
 			// acceleration; the origin above stays in the list.
@@ -11951,6 +11954,123 @@ namespace {
 			settings().get_int(settings_pack::max_web_seed_connections), 100);
 		m_ns_lane_targets = m_ns_scheduler.target_lanes(
 			static_cast<std::uint32_t>((std::max)(0, max_total)));
+		if (m_ns_lane_boost_until == 0)
+			m_ns_lane_boost_until = now_ms + 8000;
+		if (now_ms < m_ns_lane_boost_until && !m_ns_lane_targets.empty())
+		{
+			// Spend the whole budget on the origin groups while the rate
+			// estimator is still cold. Mirrors are optional and may be much
+			// slower than the origin, so they get only their primary lane
+			// during the boost. Within the origins, split the budget by the
+			// bytes each host actually serves: a Minecraft torrent may put
+			// nearly all of its bytes on one host while three other hosts
+			// only carry a handful of files.
+			std::map<std::string, std::uint64_t> weights;
+			if (m_torrent_file)
+			{
+				file_storage const& fs = m_torrent_file->layout();
+				for (auto const& web : m_web_seeds)
+				{
+					if (web.ns_lane_group.empty() || web.ns_lane != 0
+						|| !web.ns_is_origin || web.have_files.empty())
+						continue;
+					std::uint64_t w = 0;
+					for (file_index_t const f : fs.file_range())
+					{
+						if (!web.have_files.get_bit(f) || fs.pad_file_at(f))
+							continue;
+						w += static_cast<std::uint64_t>(fs.file_size(f));
+					}
+					if (w > 0) weights[web.ns_lane_group] = w;
+				}
+			}
+
+			std::uint32_t const max_lanes =
+				m_ns_scheduler.cfg().max_lanes_per_group;
+			if (!weights.empty())
+			{
+				std::uint64_t total_weight = 0;
+				for (auto const& kv : weights) total_weight += kv.second;
+				std::uint32_t mirror_groups = 0;
+				for (auto& kv : m_ns_lane_targets)
+				{
+					if (weights.find(kv.first) == weights.end())
+					{
+						kv.second = 1;
+						++mirror_groups;
+					}
+				}
+				std::uint32_t const budget = max_total > int(mirror_groups)
+					? static_cast<std::uint32_t>(max_total) - mirror_groups
+					: 1;
+				std::uint32_t used = 0;
+				for (auto& kv : m_ns_lane_targets)
+				{
+					auto const it = weights.find(kv.first);
+					if (it == weights.end()) continue;
+					auto const share = static_cast<std::uint32_t>(
+						(std::uint64_t(budget) * it->second) / total_weight);
+					kv.second = (std::max)(std::uint32_t(1),
+						(std::min)(share, max_lanes));
+					used += kv.second;
+				}
+				while (used < budget)
+				{
+					std::string best;
+					std::uint64_t best_weight = 0;
+					for (auto& kv : m_ns_lane_targets)
+					{
+						auto const it = weights.find(kv.first);
+						if (it == weights.end() || kv.second >= max_lanes)
+							continue;
+						if (it->second > best_weight)
+						{
+							best_weight = it->second;
+							best = kv.first;
+						}
+					}
+					if (best.empty()) break;
+					++m_ns_lane_targets[best];
+					++used;
+				}
+				while (used > budget)
+				{
+					std::string best;
+					std::uint32_t best_share = 1;
+					for (auto& kv : m_ns_lane_targets)
+					{
+						if (weights.find(kv.first) == weights.end()) continue;
+						if (kv.second > best_share)
+						{
+							best_share = kv.second;
+							best = kv.first;
+						}
+					}
+					if (best.empty()) break;
+					--m_ns_lane_targets[best];
+					--used;
+				}
+			}
+			else
+			{
+				// No origin metadata (for example an external-mirror-only
+				// torrent): fall back to an even split over all groups.
+				auto const budget = static_cast<std::uint32_t>(
+					(std::max)(0, max_total));
+				auto const groups = static_cast<std::uint32_t>(
+					m_ns_lane_targets.size());
+				std::uint32_t const base = groups > 0 ? budget / groups : 0;
+				std::uint32_t const extra = groups > 0 ? budget % groups : 0;
+				std::uint32_t index = 0;
+				for (auto& kv : m_ns_lane_targets)
+				{
+					std::uint32_t const share = base + (index < extra ? 1 : 0);
+					kv.second = (std::max)(std::uint32_t(1),
+						(std::min)(share, max_lanes));
+					++index;
+				}
+			}
+		}
 
 		ns_ensure_web_seed_lanes();
 

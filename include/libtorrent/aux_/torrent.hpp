@@ -232,6 +232,11 @@ namespace libtorrent::aux {
 		// ns_lane > 0. Non-NS web seeds leave this empty and are unaffected.
 		std::string ns_lane_group;
 		std::uint8_t ns_lane = 0;
+		// Nodestone: true for a seed created from a file's origin host (as
+		// opposed to a mirror of that host). The initial lane boost spends its
+		// budget on origin groups first, because mirrors are optional and may
+		// be much slower than the origin.
+		bool ns_is_origin = false;
 
 		// if this bitfield is non-empty, it represents the files this web server
 		// has.
@@ -247,9 +252,12 @@ namespace libtorrent::aux {
 			retry = std::move(rhs.retry);
 			endpoints = std::move(rhs.endpoints);
 			peer_info = std::move(rhs.peer_info);
+			ns_last_payload = std::move(rhs.ns_last_payload);
+			ns_stall_samples = std::move(rhs.ns_stall_samples);
 			supports_keepalive = std::move(rhs.supports_keepalive);
 			resolving = std::move(rhs.resolving);
 			removed = std::move(rhs.removed);
+			interesting = std::move(rhs.interesting);
 			ephemeral = std::move(rhs.ephemeral);
 			no_local_ips = std::move(rhs.no_local_ips);
 			redirect_depth = std::move(rhs.redirect_depth);
@@ -260,6 +268,7 @@ namespace libtorrent::aux {
 			ns_paths = std::move(rhs.ns_paths);
 			ns_lane_group = std::move(rhs.ns_lane_group);
 			ns_lane = std::move(rhs.ns_lane);
+			ns_is_origin = std::move(rhs.ns_is_origin);
 			have_files = std::move(rhs.have_files);
 			return *this;
 		}
@@ -1594,6 +1603,11 @@ namespace libtorrent::aux {
 		// second and consumed by ns_ensure_web_seed_lanes().
 		ns_sched::scheduler m_ns_scheduler;
 		std::map<std::string, std::uint32_t> m_ns_lane_targets;
+		// Nodestone: during the first few seconds of a download the rate
+		// estimate is still warming up; allocate the whole lane budget up
+		// front so the TCP/TLS handshakes overlap instead of waiting for the
+		// EWMA to grant one lane at a time.
+		std::int64_t m_ns_lane_boost_until = 0;
 		// Nodestone: a healthy regular peer already supplies better throughput
 		// than the HTTP web seeds. Drop the web seeds while that holds and
 		// bring them back if the peer stalls or disappears.
