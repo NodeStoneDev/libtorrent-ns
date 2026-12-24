@@ -12008,7 +12008,7 @@ namespace {
 				{
 					auto const it = weights.find(kv.first);
 					if (it == weights.end()) continue;
-					std::uint32_t const share = static_cast<std::uint32_t>(
+					auto const share = static_cast<std::uint32_t>(
 						(std::uint64_t(budget) * it->second) / total_weight);
 					kv.second = (std::max)(std::uint32_t(1),
 						(std::min)(share, max_lanes));
@@ -12055,7 +12055,7 @@ namespace {
 			{
 				// No origin metadata (for example an external-mirror-only
 				// torrent): fall back to an even split over all groups.
-				std::uint32_t const budget = static_cast<std::uint32_t>(
+				auto const budget = static_cast<std::uint32_t>(
 					(std::max)(0, max_total));
 				std::uint32_t const groups = static_cast<std::uint32_t>(
 					m_ns_lane_targets.size());
