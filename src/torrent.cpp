@@ -12057,7 +12057,7 @@ namespace {
 				// torrent): fall back to an even split over all groups.
 				auto const budget = static_cast<std::uint32_t>(
 					(std::max)(0, max_total));
-				std::uint32_t const groups = static_cast<std::uint32_t>(
+				auto const groups = static_cast<std::uint32_t>(
 					m_ns_lane_targets.size());
 				std::uint32_t const base = groups > 0 ? budget / groups : 0;
 				std::uint32_t const extra = groups > 0 ? budget % groups : 0;
