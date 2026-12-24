@@ -4859,7 +4859,7 @@ namespace {
 
 	void peer_connection::set_ns_sched_queue_size(int const blocks)
 	{
-		if (blocks <= 0)
+		if (blocks <= 0 || blocks >= int(m_desired_queue_size))
 		{
 			m_ns_sched_queue_size = 0;
 			return;

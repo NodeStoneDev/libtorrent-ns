@@ -64,7 +64,7 @@ struct config
 	// capping that host at eight connections while the plain engine uses 64
 	// leaves most of the available bandwidth unused.
 	std::int64_t lane_target_bytes = 512 * 1024;
-	std::uint32_t max_lanes_per_group = 64;
+	std::uint32_t max_lanes_per_group = 128;
 
 	// Idle entries are dropped after this long without an observation.
 	std::int64_t idle_forget_ms = 5000;

@@ -232,6 +232,11 @@ namespace libtorrent::aux {
 		// ns_lane > 0. Non-NS web seeds leave this empty and are unaffected.
 		std::string ns_lane_group;
 		std::uint8_t ns_lane = 0;
+		// Nodestone: true for a seed created from a file's origin host (as
+		// opposed to a mirror of that host). The initial lane boost spends its
+		// budget on origin groups first, because mirrors are optional and may
+		// be much slower than the origin.
+		bool ns_is_origin = false;
 
 		// if this bitfield is non-empty, it represents the files this web server
 		// has.
@@ -1594,6 +1599,11 @@ namespace libtorrent::aux {
 		// second and consumed by ns_ensure_web_seed_lanes().
 		ns_sched::scheduler m_ns_scheduler;
 		std::map<std::string, std::uint32_t> m_ns_lane_targets;
+		// Nodestone: during the first few seconds of a download the rate
+		// estimate is still warming up; allocate the whole lane budget up
+		// front so the TCP/TLS handshakes overlap instead of waiting for the
+		// EWMA to grant one lane at a time.
+		std::int64_t m_ns_lane_boost_until = 0;
 		// Nodestone: a healthy regular peer already supplies better throughput
 		// than the HTTP web seeds. Drop the web seeds while that holds and
 		// bring them back if the peer stalls or disappears.
