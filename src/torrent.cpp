@@ -10630,7 +10630,7 @@ namespace {
 				if (!out.empty()) out += '/';
 				for (char const ch : segments[i])
 				{
-					unsigned char const c = static_cast<unsigned char>(ch);
+					auto const c = static_cast<unsigned char>(ch);
 					if (ns_url_path_char(c))
 					{
 						out += char(c);
@@ -10651,7 +10651,7 @@ namespace {
 			if (host.empty()) return false;
 			for (char const ch : host)
 			{
-				unsigned char const c = static_cast<unsigned char>(ch);
+				auto const c = static_cast<unsigned char>(ch);
 				if (c <= 0x20 || c == 0x7f || c == '/' || c == '?' || c == '#'
 					|| c == '@' || c == '[' || c == ']' || c == '\\' || c == ':')
 					return false;
@@ -10734,7 +10734,7 @@ namespace {
 			if (rest.empty()) return false;
 			for (char const ch : rest)
 			{
-				unsigned char const c = static_cast<unsigned char>(ch);
+				auto const c = static_cast<unsigned char>(ch);
 				if (c <= 0x20 || c == 0x7f || c == '?' || c == '#' || c == '\\')
 					return false;
 			}
