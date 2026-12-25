@@ -4859,15 +4859,17 @@ namespace {
 
 	void peer_connection::set_ns_sched_queue_size(int const blocks)
 	{
-		if (blocks <= 0 || blocks >= int(m_desired_queue_size))
+		if (blocks <= 0)
 		{
 			m_ns_sched_queue_size = 0;
 			return;
 		}
 		int const clamped = (std::min)(blocks, int(m_max_out_request_queue));
-		m_ns_sched_queue_size = static_cast<std::uint16_t>(
-			(std::max)(1, clamped));
-		m_desired_queue_size = m_ns_sched_queue_size;
+		std::uint16_t const cap = static_cast<std::uint16_t>((std::max)(1, clamped));
+		m_ns_sched_queue_size = cap;
+		// Keep the effective target at the cap; request_a_block() refills in
+		// batches when the outstanding window has drained to half.
+		if (cap < m_desired_queue_size) m_desired_queue_size = cap;
 	}
 
 	void peer_connection::update_desired_queue_size()

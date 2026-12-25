@@ -66,6 +66,11 @@ class TORRENT_EXTRA_EXPORT web_peer_connection : public web_connection_base
 
 		bool received_invalid_data(piece_index_t index, bool single_peer) override;
 
+		// Nodestone: retire an active scheduler lane. This disconnects the
+		// connection and unlinks the ephemeral web_seed_t entry safely, so
+		// m_web never changes to a freed entry.
+		void ns_retire_lane();
+
 	private:
 
 		void on_receive_padfile();

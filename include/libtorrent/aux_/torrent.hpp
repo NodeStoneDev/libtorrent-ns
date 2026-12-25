@@ -163,6 +163,12 @@ namespace libtorrent::aux {
 		// delivered less than ``ns_web_seed_stall_rate``.
 		int ns_stall_samples = 0;
 
+		// Nodestone: per-lane stall detection. A lane that stays far below
+		// its sibling lanes is recycled to get a fresh connection/CDN edge
+		// while the rest of the group keeps downloading.
+		std::int64_t ns_lane_last_payload = -1;
+		int ns_lane_slow_samples = 0;
+
 		// this is initialized to true, but if we discover the
 		// server not to support it, it's set to false, and we
 		// make larger requests.
@@ -254,6 +260,8 @@ namespace libtorrent::aux {
 			peer_info = std::move(rhs.peer_info);
 			ns_last_payload = std::move(rhs.ns_last_payload);
 			ns_stall_samples = std::move(rhs.ns_stall_samples);
+			ns_lane_last_payload = std::move(rhs.ns_lane_last_payload);
+			ns_lane_slow_samples = std::move(rhs.ns_lane_slow_samples);
 			supports_keepalive = std::move(rhs.supports_keepalive);
 			resolving = std::move(rhs.resolving);
 			removed = std::move(rhs.removed);

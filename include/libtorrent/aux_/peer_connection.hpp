@@ -526,6 +526,7 @@ namespace libtorrent::aux {
 		// may keep in flight. A value <= 0 disables the override and lets the
 		// normal request_queue_time model take over again.
 		void set_ns_sched_queue_size(int blocks);
+		int ns_sched_queue_size() const { return m_ns_sched_queue_size; }
 
 		// compares this connection against the given connection
 		// for which one is more eligible for an unchoke.

@@ -11737,6 +11737,15 @@ namespace {
 		if (m_ns_web_seed_stall_retries >= settings().get_int(settings_pack::ns_web_seed_stall_limit))
 			return;
 
+		// At the tail only a handful of pieces are still wanted. A whole
+		// group can be sitting on the last few blocks behind one slow HTTP
+		// request; do not make the download wait out the normal stall window
+		// for that. Shorten the window and reconnect the group immediately
+		// so another lane can pick up the remaining blocks.
+		bool const tail = m_picker && m_picker->num_want_left() <= 4;
+		int const effective_stall_timeout = tail
+			? (std::min)(stall_timeout, 2) : stall_timeout;
+
 		std::int64_t const min_rate = settings().get_int(settings_pack::ns_web_seed_stall_rate);
 		int const dwell = settings().get_int(settings_pack::ns_web_seed_dwell);
 
@@ -11775,11 +11784,12 @@ namespace {
 				continue;
 			}
 
-			if (++web.ns_stall_samples < stall_timeout) continue;
+			if (++web.ns_stall_samples < effective_stall_timeout) continue;
 
 			web.ns_stall_samples = 0;
 			web.ns_last_payload = -1;
-			web.retry = aux::time_now32() + seconds32(dwell);
+			web.retry = tail ? aux::time_now32()
+				: aux::time_now32() + seconds32(dwell);
 			++m_ns_web_seed_stall_retries;
 			dropped.push_back(p);
 			if (m_ns_web_seed_stall_retries >=
@@ -11852,7 +11862,7 @@ namespace {
 			}
 
 			++samples;
-			if (samples < stall_timeout)
+			if (samples < effective_stall_timeout)
 			{
 				for (auto* web : webs)
 					web->ns_stall_samples = samples;
@@ -11863,7 +11873,8 @@ namespace {
 			{
 				web->ns_stall_samples = 0;
 				web->ns_last_payload = -1;
-				web->retry = aux::time_now32() + seconds32(dwell);
+				web->retry = tail ? aux::time_now32()
+					: aux::time_now32() + seconds32(dwell);
 			}
 			++m_ns_web_seed_stall_retries;
 			dropped.insert(dropped.end(), conns.begin(), conns.end());
@@ -11873,6 +11884,88 @@ namespace {
 		// seed list is no longer being iterated.
 		for (auto* p : dropped)
 			p->disconnect(errors::timed_out, operation_t::bittorrent);
+
+		// Healthy groups can still contain individual HTTP lanes stuck on a
+		// bad CDN edge or TCP connection. Those lanes hold queued blocks and
+		// cap the group's throughput even though the group total is healthy.
+		// Recycle only lanes that stay far below their siblings for several
+		// seconds, and only extra lanes; the primary lane is left in place.
+		if (tail || !m_picker || m_picker->num_want_left() <= 16) return;
+
+		std::map<std::string, std::vector<web_seed_t*>> active_groups;
+		for (auto& web : m_web_seeds)
+		{
+			if (!web.ns_lane_group.empty() && web.peer_info.connection != nullptr)
+				active_groups[web.ns_lane_group].push_back(&web);
+		}
+
+		std::vector<web_peer_connection*> recycle;
+		for (auto& [group, webs] : active_groups)
+		{
+			if (webs.size() < 4) continue;
+
+			struct lane_sample
+			{
+				web_seed_t* web;
+				double delta;
+			};
+			std::vector<lane_sample> lanes;
+			std::vector<double> deltas;
+			lanes.reserve(webs.size());
+			deltas.reserve(webs.size());
+			for (auto* web : webs)
+			{
+				auto const cur = web->peer_info.connection->statistics()
+					.total_payload_download();
+				if (web->ns_lane_last_payload < 0
+					|| cur < std::uint64_t(web->ns_lane_last_payload))
+				{
+					web->ns_lane_last_payload = std::int64_t(cur);
+					web->ns_lane_slow_samples = 0;
+					continue;
+				}
+				double const delta = double(cur
+					- std::uint64_t(web->ns_lane_last_payload));
+				web->ns_lane_last_payload = std::int64_t(cur);
+				lanes.push_back({web, delta});
+				deltas.push_back(delta);
+			}
+			if (lanes.size() < 4) continue;
+			std::sort(deltas.begin(), deltas.end());
+			double const median = deltas[deltas.size() / 2];
+			double const threshold = (std::max)(16384.0, median * 0.25);
+
+			std::vector<lane_sample> candidates;
+			for (auto& lane : lanes)
+			{
+				if (lane.delta < threshold)
+				{
+					++lane.web->ns_lane_slow_samples;
+					if (lane.web->ns_lane != 0
+						&& lane.web->ns_lane_slow_samples >= 3)
+						candidates.push_back(lane);
+				}
+				else
+					lane.web->ns_lane_slow_samples = 0;
+			}
+			if (candidates.empty()) continue;
+			std::sort(candidates.begin(), candidates.end(),
+				[](lane_sample const& a, lane_sample const& b)
+				{
+					if (a.delta != b.delta) return a.delta < b.delta;
+					return a.web->ns_lane < b.web->ns_lane;
+				});
+			int const budget = (std::max)(1, int(webs.size()) / 32);
+			for (int i = 0; i < budget && i < int(candidates.size()); ++i)
+			{
+				web_seed_t* const web = candidates[i].web;
+				if (web->peer_info.connection == nullptr) continue;
+				recycle.push_back(static_cast<web_peer_connection*>(
+					web->peer_info.connection));
+			}
+		}
+		for (auto* p : recycle)
+			p->ns_retire_lane();
 	}
 
 	void torrent::ns_scheduler_tick()
@@ -11954,8 +12047,14 @@ namespace {
 			settings().get_int(settings_pack::max_web_seed_connections), 100);
 		m_ns_lane_targets = m_ns_scheduler.target_lanes(
 			static_cast<std::uint32_t>((std::max)(0, max_total)));
+		for (auto const& web : m_web_seeds)
+		{
+			if (!web.ns_lane_group.empty()
+				&& m_ns_lane_targets.find(web.ns_lane_group) == m_ns_lane_targets.end())
+				m_ns_lane_targets[web.ns_lane_group] = 1;
+		}
 		if (m_ns_lane_boost_until == 0)
-			m_ns_lane_boost_until = now_ms + 8000;
+			m_ns_lane_boost_until = now_ms + 4000;
 		if (now_ms < m_ns_lane_boost_until && !m_ns_lane_targets.empty())
 		{
 			// Spend the whole budget on the origin groups while the rate
@@ -11965,6 +12064,18 @@ namespace {
 			// bytes each host actually serves: a Minecraft torrent may put
 			// nearly all of its bytes on one host while three other hosts
 			// only carry a handful of files.
+			// During the first part of the boost no data has arrived yet and
+			// some origin hosts are still resolving. Do not let connection
+			// timing decide the split then; count every origin group and move
+			// lanes once the slow groups become observable.
+			bool const boost_early = m_ns_lane_boost_until - now_ms > 2500;
+			std::set<std::string> active_groups;
+			for (auto const& web : m_web_seeds)
+			{
+				if (!web.ns_lane_group.empty()
+					&& web.peer_info.connection != nullptr)
+					active_groups.insert(web.ns_lane_group);
+			}
 			std::map<std::string, std::uint64_t> weights;
 			if (m_torrent_file)
 			{
@@ -11972,7 +12083,9 @@ namespace {
 				for (auto const& web : m_web_seeds)
 				{
 					if (web.ns_lane_group.empty() || web.ns_lane != 0
-						|| !web.ns_is_origin || web.have_files.empty())
+						|| !web.ns_is_origin || web.have_files.empty()
+						|| (!boost_early
+							&& active_groups.count(web.ns_lane_group) == 0))
 						continue;
 					std::uint64_t w = 0;
 					for (file_index_t const f : fs.file_range())
@@ -11985,8 +12098,9 @@ namespace {
 				}
 			}
 
-			std::uint32_t const max_lanes =
-				m_ns_scheduler.cfg().max_lanes_per_group;
+			std::uint32_t const max_lanes = (std::min)(
+				m_ns_scheduler.cfg().max_lanes_per_group,
+				static_cast<std::uint32_t>((std::max)(0, max_total)));
 			if (!weights.empty())
 			{
 				std::uint64_t total_weight = 0;
@@ -11997,7 +12111,7 @@ namespace {
 					if (weights.find(kv.first) == weights.end())
 					{
 						kv.second = 1;
-						++mirror_groups;
+						mirror_groups += 1;
 					}
 				}
 				std::uint32_t const budget = max_total > int(mirror_groups)
@@ -12071,7 +12185,6 @@ namespace {
 				}
 			}
 		}
-
 		ns_ensure_web_seed_lanes();
 
 		// Web seeds and ordinary peers compete for the same pieces. When a
@@ -12081,7 +12194,7 @@ namespace {
 		int const web_connections = int(active_web_conns.size());
 		std::int64_t const web_budget = regular_peers > 0
 			? std::int64_t(8 * 1024 * 1024)
-			: std::int64_t(64 * 1024 * 1024);
+			: std::int64_t(128 * 1024 * 1024);
 		std::int64_t const lane_budget = web_budget / (std::max)(1, web_connections);
 
 		for (auto& web : m_web_seeds)
@@ -12109,6 +12222,7 @@ namespace {
 				groups[i->ns_lane_group].push_back(i);
 		}
 
+		std::vector<web_peer_connection*> retire;
 		for (auto& [group, entries] : groups)
 		{
 			auto primary = m_web_seeds.end();
@@ -12133,7 +12247,7 @@ namespace {
 			desired = (std::max)(std::uint32_t(1),
 				(std::min)(desired, m_ns_scheduler.cfg().max_lanes_per_group));
 
-			int const current = int(entries.size());
+			int const current = 1 + int(extra.size());
 			if (current < int(desired))
 			{
 				for (int n = current; n < int(desired); ++n)
@@ -12151,6 +12265,8 @@ namespace {
 					clone.restart_piece.clear();
 					clone.ns_last_payload = -1;
 					clone.ns_stall_samples = 0;
+					clone.ns_lane_last_payload = -1;
+					clone.ns_lane_slow_samples = 0;
 					clone.ns_lane = next_lane++;
 					m_web_seeds.push_back(std::move(clone));
 				}
@@ -12158,15 +12274,56 @@ namespace {
 			else if (current > int(desired))
 			{
 				int excess = current - int(desired);
-				for (auto it = extra.rbegin(); it != extra.rend() && excess > 0;
-					++it, --excess)
+				std::vector<std::list<web_seed_t>::iterator> orphans;
+					std::vector<std::pair<double, std::list<web_seed_t>::iterator>> active;
+				for (auto it : extra)
 				{
-					if ((*it)->peer_info.connection != nullptr || (*it)->resolving)
-						continue;
-					m_web_seeds.erase(*it);
+					if (it->peer_info.connection != nullptr)
+					{
+						if (!it->resolving)
+						active.emplace_back(
+							it->peer_info.connection->statistics().download_payload_rate()
+							, it);
+					}
+					else if (!it->resolving && excess > 0)
+					{
+						orphans.push_back(it);
+						--excess;
+					}
+				}
+				for (auto it : orphans)
+					m_web_seeds.erase(it);
+
+				// Slots are global but connections belong to a source group.
+				// When a group no longer needs all its lanes, hand them back
+				// to the groups that can use them. Ignore tiny target
+				// fluctuations to avoid reconnecting for a single lane.
+				int const hysteresis = (std::max)(2, int(desired) / 4);
+				if (excess > 0 && current - int(desired) >= hysteresis)
+				{
+					std::sort(active.begin(), active.end(),
+						[](auto const& a, auto const& b)
+						{
+							if (a.first != b.first) return a.first < b.first;
+							return a.second->ns_lane < b.second->ns_lane;
+						});
+					for (auto const& lane : active)
+					{
+						if (excess <= 0) break;
+						lane.second->interesting = false;
+						retire.push_back(static_cast<web_peer_connection*>(
+							lane.second->peer_info.connection));
+						--excess;
+					}
 				}
 			}
 		}
+
+		// Disconnecting walks the connection list, so do it after iterating
+		// m_web_seeds. ns_retire_lane() also unlinks the entry while the
+		// connection still owns a valid m_web pointer.
+		for (auto* p : retire)
+			p->ns_retire_lane();
 	}
 
 	bool torrent::ns_scheduler_apply(peer_connection& c)
@@ -12244,24 +12401,23 @@ namespace {
 
 		auto const now = aux::time_now32();
 
-		// keep trying web-seeds if there are any
-		// first find out which web seeds we are connected to
-		for (auto i = m_web_seeds.begin(); i != m_web_seeds.end() && limit > 0;)
+		int active_web_seeds = 0;
+		for (auto const& web : m_web_seeds)
+			if (web.peer_info.connection != nullptr || web.resolving)
+				++active_web_seeds;
+		int const available = (std::max)(0, limit - active_web_seeds);
+		int connected = 0;
+		for (auto i = m_web_seeds.begin();
+			i != m_web_seeds.end() && connected < available;)
 		{
 			auto const w = i++;
 			if (w->disabled || w->removed || w->retry > now || !w->interesting)
 				continue;
-
-			// this web seed has redirected all its files to other URLs. We
-			// won't connect to it again, and it's not supposed to keep the
-			// web seeds it redirected to from being connected
 			if (!w->have_files.empty() && w->have_files.none_set())
 				continue;
-
-			--limit;
 			if (w->peer_info.connection || w->resolving)
 				continue;
-
+			++connected;
 			connect_to_url_seed(w);
 		}
 	}
