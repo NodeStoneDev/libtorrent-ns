@@ -11918,7 +11918,7 @@ namespace {
 				auto const cur = web->peer_info.connection->statistics()
 					.total_payload_download();
 				if (web->ns_lane_last_payload < 0
-					|| cur < std::uint64_t(web->ns_lane_last_payload))
+					|| cur < web->ns_lane_last_payload)
 				{
 					web->ns_lane_last_payload = std::int64_t(cur);
 					web->ns_lane_slow_samples = 0;
