@@ -11924,7 +11924,7 @@ namespace {
 					web->ns_lane_slow_samples = 0;
 					continue;
 				}
-				double const delta = double(cur
+				auto const delta = double(cur
 					- std::uint64_t(web->ns_lane_last_payload));
 				web->ns_lane_last_payload = std::int64_t(cur);
 				lanes.push_back({web, delta});
