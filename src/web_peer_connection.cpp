@@ -782,6 +782,13 @@ void web_peer_connection::disable(error_code const& ec)
 	TORRENT_ASSERT(is_disconnecting());
 }
 
+void web_peer_connection::ns_retire_lane()
+{
+	if (m_web == nullptr) return;
+	m_web->interesting = false;
+	disable(errors::timed_out);
+}
+
 void web_peer_connection::handle_redirect(int const bytes_left)
 {
 	// this means we got a redirection request

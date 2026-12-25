@@ -72,9 +72,21 @@ namespace libtorrent::aux {
 		// via normal requests
 		int const desired_queue_size = c.desired_queue_size();
 
+		int const ns_queue_cap = c.ns_sched_queue_size();
 		int num_requests = desired_queue_size
 			- int(c.download_queue().size())
 			- int(c.request_queue().size());
+		if (ns_queue_cap > 0)
+		{
+			int const outstanding = int(c.download_queue().size())
+				+ int(c.request_queue().size());
+			// Refill only after half the in-flight window drains, then ask for
+			// the whole window in one batch. This lets the web server return a
+			// few hundred KB per HTTP request instead of one 16 KB block, while
+			// keeping the same in-flight byte cap.
+			if (outstanding > ns_queue_cap / 2) return false;
+			num_requests = ns_queue_cap - outstanding;
+		}
 
 #ifndef TORRENT_DISABLE_LOGGING
 		if (c.should_log(peer_log_alert::info))

@@ -43,14 +43,18 @@ namespace ns_sched {
 struct config
 {
 	// How far ahead the in-flight budget is planned, in milliseconds.
-	std::int64_t horizon_ms = 1000;
+	std::int64_t horizon_ms = 1500;
 
 	// Minimum in-flight budget for a live source. It keeps one block (or one
 	// small HTTP request) moving even when a source is very slow.
-	std::int64_t min_inflight_bytes = 256 * 1024;
+	std::int64_t min_inflight_bytes = 512 * 1024;
 
 	// Upper bound for a single source's in-flight budget.
 	std::int64_t max_inflight_bytes = 4 * 1024 * 1024;
+
+	// A source detected as slow keeps only this much in flight so a stalled
+	// or very slow mirror cannot hold pieces that faster sources could serve.
+	std::int64_t slow_inflight_bytes = 128 * 1024;
 
 	// EWMA time constants. The effective window of an EWMA with time constant
 	// tau is about 5 * tau for the old history to fade.
@@ -64,7 +68,9 @@ struct config
 	// capping that host at eight connections while the plain engine uses 64
 	// leaves most of the available bandwidth unused.
 	std::int64_t lane_target_bytes = 512 * 1024;
-	std::uint32_t max_lanes_per_group = 128;
+	// ns_lane is stored in uint8_t (lane 0 is the primary), so keep headroom
+	// below 256. target_lanes() also clamps this to the global lane budget.
+	std::uint32_t max_lanes_per_group = 240;
 
 	// Idle entries are dropped after this long without an observation.
 	std::int64_t idle_forget_ms = 5000;
@@ -245,7 +251,7 @@ public:
 		if (now_ms < e.cooldown_until)
 			return 0;
 		if (is_slow(e, now_ms))
-			return m_cfg.min_inflight_bytes;
+			return m_cfg.slow_inflight_bytes;
 
 		double const bytes = e.rate_short * double(m_cfg.horizon_ms) / 1000.0;
 		if (bytes <= double(m_cfg.min_inflight_bytes)) return m_cfg.min_inflight_bytes;
@@ -271,13 +277,6 @@ public:
 		std::vector<candidate> candidates;
 		candidates.reserve(m_groups.size());
 
-		double max_group_long = 0.0;
-		for (auto const& kv : m_groups)
-		{
-			if (kv.second.active == 0) continue;
-			max_group_long = std::max(max_group_long, kv.second.rate_long_sum);
-		}
-
 		for (auto const& kv : m_groups)
 		{
 			group_info const& g = kv.second;
@@ -286,24 +285,14 @@ public:
 			c.group = kv.first;
 			c.rate_short = g.rate_short_sum;
 			c.rate_long = g.rate_long_sum;
-
-			bool const slow = max_group_long > 0.0
-				&& g.rate_long_sum < std::max(m_cfg.slow_min_bps,
-					m_cfg.slow_ratio * max_group_long);
-			if (slow)
-			{
-				c.demand = 1;
-			}
-			else
-			{
-				double const want = c.rate_short * double(m_cfg.horizon_ms)
-					/ 1000.0 / double(std::max<std::int64_t>(1, m_cfg.lane_target_bytes));
-				double const ceil_want = std::ceil(want);
-				std::uint32_t demand = ceil_want <= 1.0 ? 1
-					: std::uint32_t(std::min<double>(ceil_want,
-						double(m_cfg.max_lanes_per_group)));
-				c.demand = std::max<std::uint32_t>(1, demand);
-			}
+			// The global lane budget is scarce, not the per-group one. Do not
+			// stop handing out lanes merely because a group's current rate is
+			// below the old target-throughput heuristic: when only one fast
+			// origin group is left it should be able to use the whole budget.
+			// The greedy loop below still gives slower groups proportionally
+			// fewer lanes, so a slow mirror never receives the whole budget
+			// while a faster origin group is active.
+			c.demand = (std::min)(m_cfg.max_lanes_per_group, max_total_lanes);
 			candidates.push_back(std::move(c));
 		}
 
@@ -329,7 +318,7 @@ public:
 		while (used < max_total_lanes)
 		{
 			candidate* best = nullptr;
-			double best_score = -1.0;
+			double best_score = 0.0;
 			for (auto& c : candidates)
 			{
 				if (c.lanes == 0 || c.lanes >= c.demand) continue;
