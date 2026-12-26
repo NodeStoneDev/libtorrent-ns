@@ -3149,6 +3149,14 @@ retry:
 		}
 
 		error_code ec;
+		if (!m_settings.get_bool(settings_pack::ns_enable_peers))
+		{
+#ifndef TORRENT_DISABLE_LOGGING
+			session_log(" <== INCOMING CONNECTION [ ignored, peer transport disabled ]");
+#endif
+			return;
+		}
+
 		// we got a connection request!
 		tcp::endpoint endp = s.remote_endpoint(ec);
 
@@ -5772,6 +5780,15 @@ retry:
 		else
 			stop_dht();
 #endif
+	}
+
+	void session_impl::update_ns_sources()
+	{
+		// Nodestone: peer and web-seed transport can be turned off and back
+		// on while torrents are running. Torrents drop the affected
+		// connections but keep their source lists and scheduler state.
+		for (auto const& t : m_torrents)
+			t->ns_sources_changed();
 	}
 
 	void session_impl::update_dht_bootstrap_nodes()

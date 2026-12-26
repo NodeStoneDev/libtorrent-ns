@@ -6939,6 +6939,8 @@ namespace {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
+		if (!settings().get_bool(settings_pack::ns_enable_web_seeds)) return;
+
 		TORRENT_ASSERT(!web->resolving);
 		if (web->resolving) return;
 
@@ -7123,6 +7125,8 @@ namespace {
 #endif
 		web->resolving = false;
 
+		if (!settings().get_bool(settings_pack::ns_enable_web_seeds)) return;
+
 		if (web->removed)
 		{
 #ifndef TORRENT_DISABLE_LOGGING
@@ -7215,6 +7219,8 @@ namespace {
 		debug_log("completed resolve: %s", web->url.c_str());
 #endif
 		web->resolving = false;
+		if (!settings().get_bool(settings_pack::ns_enable_web_seeds)) return;
+
 		if (web->removed)
 		{
 #ifndef TORRENT_DISABLE_LOGGING
@@ -7225,6 +7231,8 @@ namespace {
 		}
 
 		if (m_abort) return;
+
+		if (!settings().get_bool(settings_pack::ns_enable_web_seeds)) return;
 
 		if (e || addrs.empty())
 		{
@@ -8170,6 +8178,8 @@ namespace {
 		TORRENT_ASSERT(peerinfo);
 		TORRENT_ASSERT(peerinfo->connection == nullptr);
 
+		if (!settings().get_bool(settings_pack::ns_enable_peers)) return false;
+
 #if TORRENT_USE_RTC
 		if (peerinfo->is_rtc_addr)
 		{
@@ -8634,6 +8644,11 @@ namespace {
 	{
 //		INVARIANT_CHECK;
 
+		if (!settings().get_bool(settings_pack::ns_enable_peers))
+		{
+			p->disconnect(errors::peer_banned, operation_t::bittorrent);
+			return false;
+		}
 #ifdef TORRENT_SSL_PEERS
 		if (is_ssl_torrent())
 		{
@@ -11731,6 +11746,7 @@ namespace {
 	void torrent::check_web_seed_stalls()
 	{
 		TORRENT_ASSERT(is_single_thread());
+		if (!settings().get_bool(settings_pack::ns_enable_web_seeds)) return;
 
 		int const stall_timeout = settings().get_int(settings_pack::ns_web_seed_stall_timeout);
 		if (stall_timeout <= 0 || m_web_seeds.empty()) return;
@@ -11971,6 +11987,7 @@ namespace {
 	void torrent::ns_scheduler_tick()
 	{
 		TORRENT_ASSERT(is_single_thread());
+		if (!settings().get_bool(settings_pack::ns_enable_web_seeds)) return;
 		if (!m_torrent_file || !m_torrent_file->has_ns_metadata()) return;
 
 		// Ordinary peers are usually much faster than the public HTTP web
@@ -12213,6 +12230,7 @@ namespace {
 	void torrent::ns_ensure_web_seed_lanes()
 	{
 		TORRENT_ASSERT(is_single_thread());
+		if (!settings().get_bool(settings_pack::ns_enable_web_seeds)) return;
 		if (!m_torrent_file || !m_torrent_file->has_ns_metadata()) return;
 
 		std::map<std::string, std::vector<std::list<web_seed_t>::iterator>> groups;
@@ -12328,6 +12346,7 @@ namespace {
 
 	bool torrent::ns_scheduler_apply(peer_connection& c)
 	{
+		if (!settings().get_bool(settings_pack::ns_enable_web_seeds)) return false;
 		aux::torrent_peer* const pi = c.peer_info_struct();
 		if (pi == nullptr) return false;
 		auto* const iface = static_cast<peer_connection_interface*>(&c);
@@ -12372,9 +12391,36 @@ namespace {
 		}
 	}
 
+	void torrent::ns_sources_changed()
+	{
+		bool const peers_enabled =
+			settings().get_bool(settings_pack::ns_enable_peers);
+		bool const web_seeds_enabled =
+			settings().get_bool(settings_pack::ns_enable_web_seeds);
+
+		std::vector<peer_connection*> dropped;
+		for (auto* p : m_connections)
+		{
+			if (p->is_disconnecting()) continue;
+			connection_type const type = p->type();
+			bool const is_peer = type == connection_type::bittorrent;
+			bool const is_web_seed = type == connection_type::url_seed
+				|| type == connection_type::http_seed;
+			if ((!peers_enabled && is_peer)
+				|| (!web_seeds_enabled && is_web_seed))
+				dropped.push_back(p);
+		}
+		for (auto* p : dropped)
+			p->disconnect(errors::peer_banned, operation_t::bittorrent);
+
+		update_want_peers();
+		update_want_tick();
+	}
+
 	void torrent::maybe_connect_web_seeds()
 	{
 		if (m_abort) return;
+		if (!settings().get_bool(settings_pack::ns_enable_web_seeds)) return;
 		if (m_ns_peer_priority) return;
 
 		// if we have everything we want we don't need to connect to any web-seed
@@ -13155,6 +13201,79 @@ namespace {
 		return ret;
 	}
 
+	void torrent::ns_get_diagnostics(ns_torrent_diagnostic* out) const
+	{
+		TORRENT_ASSERT(is_single_thread());
+		if (!out) return;
+		*out = ns_torrent_diagnostic{};
+
+		for (auto const& w : m_web_seeds)
+		{
+			ns_web_seed_diagnostic d;
+			d.url = w.url;
+			d.lane_group = w.ns_lane_group;
+			d.lane = w.ns_lane;
+			d.is_origin = w.ns_is_origin;
+			d.connected = w.peer_info.connection != nullptr;
+			d.resolving = w.resolving;
+			d.disabled = w.disabled;
+			d.interesting = w.interesting;
+			d.ephemeral = w.ephemeral;
+			d.supports_keepalive = w.supports_keepalive;
+			d.stall_samples = w.ns_stall_samples;
+			d.lane_slow_samples = w.ns_lane_slow_samples;
+			d.fail_count = static_cast<int>(w.peer_info.failcount);
+			d.redirect_depth = static_cast<int>(w.redirect_depth);
+			if (w.peer_info.connection)
+			{
+				auto const& st = w.peer_info.connection->statistics();
+				d.total_download = static_cast<std::int64_t>(st.total_payload_download());
+				d.total_upload = static_cast<std::int64_t>(st.total_payload_upload());
+				tcp::endpoint const ep = w.peer_info.connection->remote();
+				d.endpoint = ep.address().to_string() + ":" + std::to_string(ep.port());
+			}
+			else if (!w.endpoints.empty())
+			{
+				tcp::endpoint const& ep = w.endpoints.front();
+				d.endpoint = ep.address().to_string() + ":" + std::to_string(ep.port());
+			}
+			out->web_seeds.push_back(std::move(d));
+		}
+
+		for (auto const& kv : m_ns_scheduler.groups_snapshot())
+		{
+			ns_scheduler_group_diagnostic g;
+			g.group = kv.first;
+			g.active = kv.second.active;
+			g.rate_short = kv.second.rate_short_sum;
+			g.rate_long = kv.second.rate_long_sum;
+			g.max_long = kv.second.max_long;
+			g.first_seen_ms = kv.second.first_seen_ms;
+			out->scheduler_groups.push_back(std::move(g));
+		}
+
+		for (auto const& kv : m_ns_scheduler.entries_snapshot())
+		{
+			auto const& e = kv.second;
+			ns_scheduler_entry_diagnostic d;
+			d.id = kv.first;
+			d.group = e.group;
+			d.active = e.active;
+			d.laneable = e.laneable;
+			d.webseed = e.webseed;
+			d.rate_short = e.rate_short;
+			d.rate_long = e.rate_long;
+			d.cooldown_until = e.cooldown_until;
+			out->scheduler_entries.push_back(std::move(d));
+		}
+
+		out->lane_targets = m_ns_lane_targets;
+		out->max_web_seed_connections = static_cast<std::uint32_t>(
+			std::max(0, settings().get_int(settings_pack::max_web_seed_connections)));
+		out->peer_priority = m_ns_peer_priority;
+		out->stall_retries = m_ns_web_seed_stall_retries;
+	}
+
 	void torrent::remove_web_seed(std::string const& url)
 	{
 		auto const i = std::find_if(m_web_seeds.begin(), m_web_seeds.end()
@@ -13213,6 +13332,8 @@ namespace {
 	{
 		TORRENT_ASSERT(is_single_thread());
 		TORRENT_ASSERT(want_peers());
+
+		if (!settings().get_bool(settings_pack::ns_enable_peers)) return false;
 
 		torrent_state st = get_peer_list_state();
 		need_peer_list();

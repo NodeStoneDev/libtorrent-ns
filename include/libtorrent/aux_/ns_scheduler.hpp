@@ -390,6 +390,21 @@ public:
 		return double(waste_bytes) < m_cfg.hedge_waste_ratio * double(downloaded_bytes);
 	}
 
+	// NodeStone diagnostics: snapshots for external observers. The copies are
+	// safe to inspect without holding the network thread.
+	std::vector<std::pair<std::uint64_t, entry>> entries_snapshot() const
+	{
+		std::vector<std::pair<std::uint64_t, entry>> result;
+		result.reserve(m_entries.size());
+		for (auto const& kv : m_entries) result.push_back(kv);
+		return result;
+	}
+
+	std::map<std::string, group_info> groups_snapshot() const
+	{
+		return m_groups;
+	}
+
 	// Put a source into a cooldown after a failure. No data is requested from
 	// it until now_ms + backoff_ms.
 	void on_failure(std::uint64_t id, std::int64_t now_ms, std::int64_t backoff_ms)

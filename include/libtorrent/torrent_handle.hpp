@@ -48,6 +48,7 @@ see LICENSE file.
 #include "libtorrent/pex_flags.hpp"
 #include "libtorrent/client_data.hpp"
 #include "libtorrent/address.hpp" // for address_v4 and address_v6
+#include "libtorrent/ns_diagnostics.hpp"
 
 namespace libtorrent {
 namespace aux {
@@ -345,6 +346,10 @@ namespace aux {
 		// peer_info.
 		void post_peer_info() const;
 		void get_peer_info(std::vector<peer_info>& v) const;
+
+		// NodeStone diagnostics: synchronous copy of web-seed and NS scheduler
+		// state. This is not part of the stable upstream ABI.
+		void ns_diagnostics(ns_torrent_diagnostic& out) const;
 
 		// calculates ``distributed_copies``, ``distributed_full_copies`` and
 		// ``distributed_fraction``.

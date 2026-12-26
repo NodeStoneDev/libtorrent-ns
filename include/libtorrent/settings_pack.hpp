@@ -1111,6 +1111,17 @@ namespace aux {
 			// naturally evicted.
 			apply_filter_to_dht,
 
+			// Nodestone: when false, no BitTorrent peer connection may be
+			// opened or accepted. Trackers, DHT and LSD keep their own
+			// settings; only peer transport is gated.
+			ns_enable_peers,
+
+			// Nodestone: when false, no HTTP web seed may be connected,
+			// including both the torrent's url-list and NS scheduler lanes.
+			// The source list and NS scheduler state are retained so the
+			// switch can be turned back on in the same session.
+			ns_enable_web_seeds,
+
 			max_bool_setting_internal
 		};
 

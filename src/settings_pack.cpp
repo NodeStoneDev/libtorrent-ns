@@ -222,6 +222,8 @@ namespace {
 		SET(disk_disable_copy_on_write, false, nullptr),
 		SET(allow_multiple_connections_per_pid, false, nullptr),
 		SET(apply_filter_to_dht, true, nullptr),
+		SET(ns_enable_peers, true, &session_impl::update_ns_sources),
+		SET(ns_enable_web_seeds, true, &session_impl::update_ns_sources),
 	}});
 
 	CONSTEXPR_SETTINGS
@@ -359,7 +361,7 @@ namespace {
 		SET(web_seed_name_lookup_retry, 1800, nullptr),
 		SET(close_file_interval, CLOSE_FILE_INTERVAL, nullptr),
 		SET(utp_cwnd_reduce_timer, 100, nullptr),
-		SET(max_web_seed_connections, 3, nullptr),
+		SET(max_web_seed_connections, 64, nullptr),
 		SET(resolver_cache_timeout, 1200, &session_impl::update_resolver_cache_timeout),
 		SET(send_not_sent_low_watermark, 16384, nullptr),
 		SET(rate_choker_initial_threshold, 1024, nullptr),

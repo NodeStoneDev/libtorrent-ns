@@ -326,6 +326,10 @@ namespace libtorrent {
 	template TORRENT_EXPORT void
 	torrent_handle::sync_call<decltype(&aux::torrent::get_peer_info), std::vector<peer_info>*&>(
 		decltype(&aux::torrent::get_peer_info), std::vector<peer_info>*&) const;
+	template TORRENT_EXPORT void
+	torrent_handle::sync_call<decltype(&aux::torrent::ns_get_diagnostics),
+		ns_torrent_diagnostic*&>(
+		decltype(&aux::torrent::ns_get_diagnostics), ns_torrent_diagnostic*&) const;
 
 	template TORRENT_EXPORT bool
 	torrent_handle::sync_call_ret<bool, decltype(&aux::torrent::is_seed)>(
@@ -1327,6 +1331,12 @@ namespace libtorrent {
 	{
 		auto* vp = &v;
 		sync_call(&aux::torrent::get_peer_info, vp);
+	}
+
+	void torrent_handle::ns_diagnostics(ns_torrent_diagnostic& out) const
+	{
+		auto* op = &out;
+		sync_call(&aux::torrent::ns_get_diagnostics, op);
 	}
 
 	void torrent_handle::post_peer_info() const

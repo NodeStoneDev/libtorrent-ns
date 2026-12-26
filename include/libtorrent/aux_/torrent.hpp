@@ -79,6 +79,7 @@ see LICENSE file.
 #include "libtorrent/aux_/tracker_list.hpp"
 #include "libtorrent/web_seed_entry.hpp"
 #include "libtorrent/aux_/ns_scheduler.hpp"
+#include "libtorrent/ns_diagnostics.hpp"
 
 #if TORRENT_USE_RTC
     #include "libtorrent/aux_/rtc_signaling.hpp"
@@ -628,6 +629,7 @@ namespace libtorrent::aux {
 		void ns_ensure_web_seed_lanes();
 		bool ns_scheduler_apply(peer_connection& c);
 		void ns_sync_web_seed_group(web_seed_t* web);
+		void ns_sources_changed();
 
 		std::string name() const;
 		aux::allocation_slot name_idx(aux::stack_allocator& a);
@@ -844,6 +846,10 @@ namespace libtorrent::aux {
 		// for tests. An empty string value is a valid mapping (the file is
 		// served at the base URL itself).
 		std::map<std::string, std::map<int, std::string>> ns_web_seed_paths() const;
+
+		// NodeStone diagnostics: copies of web-seed state and NS scheduler
+		// state. Must be called on the network thread (via torrent_handle).
+		void ns_get_diagnostics(ns_torrent_diagnostic* out) const;
 
 		bool free_upload_slots() const
 		{ return m_num_uploads < m_max_uploads; }
