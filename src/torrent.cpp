@@ -12309,8 +12309,14 @@ namespace {
 						--excess;
 					}
 				}
+				// Drop idle lanes through remove_web_seed_iter(): it clears
+				// this web seed's embedded torrent_peer from the piece picker
+				// before the web_seed_t is freed. Erasing the entry directly
+				// leaves block_info::peer pointing at freed memory, and the
+				// next completed piece hash dereferences it in
+				// torrent::piece_passed().
 				for (auto it : orphans)
-					m_web_seeds.erase(it);
+					remove_web_seed_iter(it);
 
 				// Slots are global but connections belong to a source group.
 				// When a group no longer needs all its lanes, hand them back
