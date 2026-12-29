@@ -1,0 +1,407 @@
+name: libtorrent-ns-sys release
+
+on:
+  push:
+    tags:
+      - "ns-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag to package, for example ns-v2.1.3-ns.1"
+        required: false
+        default: "ns-v2.1.3-ns.1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: libtorrent-ns-sys-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Validate release version
+    runs-on: ubuntu-24.04
+    outputs:
+      release: ${{ steps.version.outputs.release }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Resolve and validate release identity
+        id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version || 'ns-v2.1.3-ns.1' }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            release="${GITHUB_REF_NAME}"
+          else
+            release="${REQUESTED_VERSION}"
+          fi
+          [[ "$release" == ns-v* ]] || { echo "release must start with ns-v: $release"; exit 1; }
+          version="${release#ns-v}"
+          manifest_version="$(python3 -c 'import re, pathlib; text=pathlib.Path("crates/Cargo.toml").read_text(); m=re.search(r"^version\s*=\s*\"([^\"]+)\"", text, re.M); print(m.group(1) if m else "")')"
+          test -n "$manifest_version"
+          [[ "$version" == "$manifest_version" ]] || {
+            echo "release $release does not match crates/Cargo.toml version $manifest_version"
+            exit 1
+          }
+          grep -Fq "#define LIBTORRENT_NS_VERSION \"$version\"" include/libtorrent/ns_version.hpp || {
+            echo "include/libtorrent/ns_version.hpp does not declare $version"
+            exit 1
+          }
+          for platform in linux-x64 linux-arm64 macos-x64 macos-arm64 windows-x64 windows-arm64; do
+            grep -Fq "version.workspace = true" "crates/platforms/$platform/Cargo.toml"
+          done
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  boost:
+    name: Fetch pinned Boost headers
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Download and extract Boost 1.92.0 headers
+        run: bash scripts/sys/prepare-boost.sh dist/boost
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boost-headers
+          path: dist/boost
+          if-no-files-found: error
+
+  build:
+    name: Build ${{ matrix.id }}
+    needs: [meta, boost]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-x64
+            crate: libtorrent-ns-sys-linux-x64
+            os: ubuntu-22.04
+            host_os: linux
+            shell: bash
+            msystem: ""
+            msys_bin: ""
+            toolchain_prefix: ""
+            cc: gcc
+            cxx: g++
+            cxx_flags: ""
+            openssl_target: linux-x86_64
+            openssl_cc: gcc
+            scan_flags: "-DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_SSL_PEERS -DTORRENT_USE_LIBCRYPTO -DTORRENT_USE_RTC=0 -DBOOST_ASIO_NO_DEPRECATED -DBOOST_EXCEPTION_DISABLE -DBOOST_ASIO_HAS_PTHREADS=1 -DOPENSSL_NO_SSL2 -DOPENSSL_NO_SSL3 -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_1 -DOPENSSL_NO_DTLS1"
+          - id: linux-arm64
+            crate: libtorrent-ns-sys-linux-arm64
+            os: ubuntu-22.04-arm
+            host_os: linux
+            shell: bash
+            msystem: ""
+            msys_bin: ""
+            toolchain_prefix: ""
+            cc: gcc
+            cxx: g++
+            cxx_flags: ""
+            openssl_target: linux-aarch64
+            openssl_cc: gcc
+            scan_flags: "-DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_SSL_PEERS -DTORRENT_USE_LIBCRYPTO -DTORRENT_USE_RTC=0 -DBOOST_ASIO_NO_DEPRECATED -DBOOST_EXCEPTION_DISABLE -DBOOST_ASIO_HAS_PTHREADS=1 -DOPENSSL_NO_SSL2 -DOPENSSL_NO_SSL3 -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_1 -DOPENSSL_NO_DTLS1"
+          - id: macos-x64
+            crate: libtorrent-ns-sys-macos-x64
+            os: macos-15-intel
+            host_os: macos
+            shell: bash
+            msystem: ""
+            msys_bin: ""
+            toolchain_prefix: ""
+            cc: clang
+            cxx: clang++
+            cxx_flags: ""
+            openssl_target: darwin64-x86_64-cc
+            openssl_cc: clang
+            scan_flags: "-DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_SSL_PEERS -DTORRENT_USE_LIBCRYPTO -DTORRENT_USE_RTC=0 -DBOOST_ASIO_NO_DEPRECATED -DBOOST_EXCEPTION_DISABLE -DBOOST_ASIO_HAS_PTHREADS=1 -DOPENSSL_NO_SSL2 -DOPENSSL_NO_SSL3 -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_1 -DOPENSSL_NO_DTLS1"
+          - id: macos-arm64
+            crate: libtorrent-ns-sys-macos-arm64
+            os: macos-14
+            host_os: macos
+            shell: bash
+            msystem: ""
+            msys_bin: ""
+            toolchain_prefix: ""
+            cc: clang
+            cxx: clang++
+            cxx_flags: ""
+            openssl_target: darwin64-arm64-cc
+            openssl_cc: clang
+            scan_flags: "-DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_SSL_PEERS -DTORRENT_USE_LIBCRYPTO -DTORRENT_USE_RTC=0 -DBOOST_ASIO_NO_DEPRECATED -DBOOST_EXCEPTION_DISABLE -DBOOST_ASIO_HAS_PTHREADS=1 -DOPENSSL_NO_SSL2 -DOPENSSL_NO_SSL3 -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_1 -DOPENSSL_NO_DTLS1"
+          - id: windows-x64
+            crate: libtorrent-ns-sys-windows-x64
+            os: windows-2022
+            host_os: windows
+            shell: msys2 {0}
+            msystem: UCRT64
+            msys_bin: /ucrt64/bin
+            toolchain_prefix: /ucrt64
+            cc: gcc
+            cxx: g++
+            cxx_flags: "-fno-declone-ctor-dtor"
+            openssl_target: mingw64
+            openssl_cc: gcc
+            scan_flags: "-DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_SSL_PEERS -DTORRENT_USE_LIBCRYPTO -DTORRENT_USE_RTC=0 -DBOOST_ASIO_NO_DEPRECATED -DBOOST_EXCEPTION_DISABLE -DBOOST_ASIO_ENABLE_CANCELIO -DOPENSSL_NO_SSL2 -DOPENSSL_NO_SSL3 -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_1 -DOPENSSL_NO_DTLS1"
+          - id: windows-arm64
+            crate: libtorrent-ns-sys-windows-arm64
+            os: windows-11-arm
+            host_os: windows
+            shell: msys2 {0}
+            msystem: CLANGARM64
+            msys_bin: /clangarm64/bin
+            toolchain_prefix: /clangarm64
+            cc: clang
+            cxx: clang++
+            cxx_flags: ""
+            openssl_target: mingwarm64
+            openssl_cc: clang
+            scan_flags: "-DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_SSL_PEERS -DTORRENT_USE_LIBCRYPTO -DTORRENT_USE_RTC=0 -DBOOST_ASIO_NO_DEPRECATED -DBOOST_EXCEPTION_DISABLE -DBOOST_ASIO_ENABLE_CANCELIO -DOPENSSL_NO_SSL2 -DOPENSSL_NO_SSL3 -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_1 -DOPENSSL_NO_DTLS1"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: false
+      - name: Initialize try_signal submodule
+        run: git submodule update --init --depth 1 deps/try_signal
+      - uses: actions/setup-python@v5
+        if: runner.os != 'Windows'
+        with:
+          python-version: "3.12"
+      - uses: msys2/setup-msys2@v2
+        if: matrix.msystem == 'UCRT64'
+        with:
+          msystem: ${{ matrix.msystem }}
+          release: true
+          update: false
+          install: >-
+            git
+            make
+            perl
+            diffutils
+            zip
+            curl
+            python
+          pacboy: >-
+            gcc:p
+            cmake:p
+            ninja:p
+      - uses: msys2/setup-msys2@v2
+        if: matrix.msystem == 'CLANGARM64'
+        with:
+          msystem: ${{ matrix.msystem }}
+          release: true
+          update: false
+          install: >-
+            base-devel
+            git
+            python
+            zip
+            curl
+          pacboy: >-
+            clang:p
+            lld:p
+            cmake:p
+            ninja:p
+      - name: Install Linux build tools
+        if: matrix.host_os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build patchelf zlib1g-dev libsqlite3-dev
+      - name: Install macOS build tools
+        if: matrix.host_os == 'macos'
+        run: brew install cmake ninja
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: boost-headers
+          path: dist/boost
+      - name: Build, pack, smoke test, and package (Unix)
+        if: matrix.host_os != 'windows'
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          PLATFORM_ID: ${{ matrix.id }}
+          CRATE_NAME: ${{ matrix.crate }}
+          HOST_OS: ${{ matrix.host_os }}
+          MSYS_BIN: ${{ matrix.msys_bin }}
+          TOOLCHAIN_PREFIX_VALUE: ${{ matrix.toolchain_prefix }}
+          CC_VALUE: ${{ matrix.cc }}
+          CXX_VALUE: ${{ matrix.cxx }}
+          CXX_FLAGS_VALUE: ${{ matrix.cxx_flags }}
+          OPENSSL_TARGET_VALUE: ${{ matrix.openssl_target }}
+          OPENSSL_CC_VALUE: ${{ matrix.openssl_cc }}
+          SCAN_FLAGS_VALUE: ${{ matrix.scan_flags }}
+        shell: bash
+        run: bash scripts/sys/ci-build-platform.sh
+      - name: Build, pack, smoke test, and package (Windows)
+        if: matrix.host_os == 'windows'
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          PLATFORM_ID: ${{ matrix.id }}
+          CRATE_NAME: ${{ matrix.crate }}
+          HOST_OS: ${{ matrix.host_os }}
+          MSYS_BIN: ${{ matrix.msys_bin }}
+          TOOLCHAIN_PREFIX_VALUE: ${{ matrix.toolchain_prefix }}
+          CC_VALUE: ${{ matrix.cc }}
+          CXX_VALUE: ${{ matrix.cxx }}
+          CXX_FLAGS_VALUE: ${{ matrix.cxx_flags }}
+          OPENSSL_TARGET_VALUE: ${{ matrix.openssl_target }}
+          OPENSSL_CC_VALUE: ${{ matrix.openssl_cc }}
+          SCAN_FLAGS_VALUE: ${{ matrix.scan_flags }}
+        shell: msys2 {0}
+        run: bash scripts/sys/ci-build-platform.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sys-native-${{ matrix.id }}
+          path: crates/platforms/${{ matrix.id }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sys-crate-${{ matrix.id }}
+          path: crates/target/package/${{ matrix.crate }}-${{ needs.meta.outputs.version }}.crate
+          if-no-files-found: error
+
+  package:
+    name: Assemble crates and release assets
+    needs: [meta, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sys-native-*
+          path: .
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sys-crate-*
+          path: dist/crates
+          merge-multiple: true
+      - name: Verify platform crates and parent metadata
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Make the release .crate bytes equal to what cargo publish will later
+          # upload (Cargo rewrites Cargo.toml.orig once when publishing from an
+          # extracted package). Release assets and crates.io checksums then agree.
+          python scripts/sys/canonicalize-crates.py \
+            --crate-dir dist/crates --version "${RELEASE_VERSION}"
+          for id in linux-x64 linux-arm64 macos-x64 macos-arm64 windows-x64 windows-arm64; do
+            python scripts/sys/verify-platform-crate.py \
+              "dist/crates/libtorrent-ns-sys-${id}-${RELEASE_VERSION}.crate" \
+              --name "libtorrent-ns-sys-${id}" --version "${RELEASE_VERSION}"
+          done
+          cargo fmt --manifest-path crates/Cargo.toml --all -- --check
+          cargo test --manifest-path crates/Cargo.toml -p libtorrent-ns-sys --locked
+          # The parent's six platform dependencies are not on crates.io yet.
+          # Package it against a temporary sparse registry containing the
+          # platform .crate files from this workflow run.
+          python scripts/sys/package-parent.py \
+            --crate-dir dist/crates --version "${RELEASE_VERSION}" \
+            --manifest-path crates/Cargo.toml
+      - name: Build release tarballs, SBOM, and checksums
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          SOURCE_DATE_EPOCH: ${{ github.event.head_commit.timestamp }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SOURCE_DATE_EPOCH:-}" || "${SOURCE_DATE_EPOCH}" == "null" ]]; then
+            export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          else
+            export SOURCE_DATE_EPOCH="$(date -d "${SOURCE_DATE_EPOCH}" +%s)"
+          fi
+          python scripts/sys/make-release-assets.py \
+            --version "${RELEASE_VERSION}" \
+            --commit "${GITHUB_SHA}" \
+            --crates-dir dist/crates \
+            --platforms-dir crates/platforms \
+            --out dist/release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sys-dist
+          path: dist/release
+          if-no-files-found: error
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [meta, package]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: sys-dist
+          path: dist/release
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.meta.outputs.release }}
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "${RELEASE_TAG}" == "${GITHUB_REF_NAME}" ]] || { echo "tag mismatch"; exit 1; }
+          notes="docs/releases/${RELEASE_VERSION}.md"
+          if [[ ! -f "${notes}" ]]; then
+            printf 'libtorrent-ns-sys %s\n\nRelease assets and checksums are attached.\n' "${RELEASE_VERSION}" > "${RUNNER_TEMP}/notes.md"
+            notes="${RUNNER_TEMP}/notes.md"
+          fi
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" dist/release/* --clobber
+            gh release edit "${RELEASE_TAG}" --notes-file "${notes}"
+          else
+            gh release create "${RELEASE_TAG}" dist/release/* \
+              --title "libtorrent-ns-sys ${RELEASE_VERSION}" \
+              --notes-file "${notes}" \
+              --verify-tag
+          fi
+      - name: Verify uploaded release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.meta.outputs.release }}
+        run: |
+          set -euo pipefail
+          expected="$(find dist/release -maxdepth 1 -type f | wc -l)"
+          for attempt in 1 2 3 4 5; do
+            actual="$(gh release view "${RELEASE_TAG}" --json assets --jq '.assets | length')"
+            if [[ "${actual}" -ge "${expected}" ]]; then
+              echo "GitHub Release ${RELEASE_TAG} has ${actual} assets (expected at least ${expected})"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "GitHub Release ${RELEASE_TAG} asset count ${actual:-unknown} is below ${expected}"
+          exit 1
+
+  publish-crates:
+    name: Publish seven crates to crates.io
+    needs: [meta, package]
+    if: github.ref_type == 'tag' && vars.LIBTORRENT_NS_SYS_OIDC_READY == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: sys-dist
+          path: dist/release
+      - uses: dtolnay/rust-toolchain@stable
+      - id: crates-io-auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish crates (checksum-idempotent)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+          RELEASE_TAG: ${{ needs.meta.outputs.release }}
+        run: python scripts/sys/publish-crates.py "${RELEASE_TAG}" dist/release

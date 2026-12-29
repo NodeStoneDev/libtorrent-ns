@@ -1,0 +1,11 @@
+libtorrent-ns is licensed under the BSD 3-Clause License; see LICENSE.
+
+Bundled third-party components:
+
+* Boost headers, licensed under the Boost Software License 1.0. The complete
+  license text is in native/share/licenses/Boost.txt.
+* OpenSSL, licensed under the Apache License 2.0. The complete license text is
+  in native/share/licenses/OpenSSL.txt.
+
+See native/share/libtorrent-ns/manifest.json for versions, checksums and the
+exact target triple of this payload.

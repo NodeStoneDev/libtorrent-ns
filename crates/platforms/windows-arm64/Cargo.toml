@@ -1,0 +1,13 @@
+[package]
+name = "libtorrent-ns-sys-windows-arm64"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "BSD-3-Clause AND BSL-1.0 AND Apache-2.0"
+repository.workspace = true
+description = "Native libtorrent-ns libraries and headers for aarch64-pc-windows-gnullvm"
+links = "libtorrent_ns_sys_windows_arm64"
+build = "build.rs"
+include = ["Cargo.toml", "build.rs", "src/**", "native/**", "README.md", "LICENSE", "NOTICE"]
+
+[dependencies]
