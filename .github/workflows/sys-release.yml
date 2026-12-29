@@ -121,7 +121,7 @@ jobs:
             scan_flags: "-DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_SSL_PEERS -DTORRENT_USE_LIBCRYPTO -DTORRENT_USE_RTC=0 -DBOOST_ASIO_NO_DEPRECATED -DBOOST_EXCEPTION_DISABLE -DBOOST_ASIO_HAS_PTHREADS=1 -DOPENSSL_NO_SSL2 -DOPENSSL_NO_SSL3 -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_1 -DOPENSSL_NO_DTLS1"
           - id: macos-arm64
             crate: libtorrent-ns-sys-macos-arm64
-            os: macos-14
+            os: macos-15
             host_os: macos
             shell: bash
             msystem: ""
@@ -198,6 +198,7 @@ jobs:
           install: >-
             base-devel
             git
+            perl
             python
             zip
             curl
