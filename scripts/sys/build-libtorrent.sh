@@ -11,6 +11,7 @@
 #   TOOLCHAIN_PREFIX  optional extra CMake prefix (MSYS2 MINGW_PREFIX, etc.)
 #   SYS_CC / SYS_CXX  optional explicit compilers
 #   SYS_CXX_FLAGS     optional extra CMAKE_CXX_FLAGS
+#   SYS_OSX_ARCH      optional macOS cross-build architecture (for example arm64)
 
 set -euo pipefail
 
@@ -81,6 +82,9 @@ if [[ -n "${SYS_CXX:-}" ]]; then
 fi
 if [[ -n "${SYS_CXX_FLAGS:-}" ]]; then
     cmake_args+=("-DCMAKE_CXX_FLAGS=$SYS_CXX_FLAGS")
+fi
+if [[ -n "${SYS_OSX_ARCH:-}" ]]; then
+    cmake_args+=("-DCMAKE_OSX_ARCHITECTURES=$SYS_OSX_ARCH")
 fi
 
 note "configuring libtorrent-ns for $PREFIX"

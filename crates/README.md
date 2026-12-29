@@ -79,9 +79,10 @@ Linux 打包前会用 `patchelf --set-soname` 固定 SONAME，macOS 用 `install
 
 1. `meta`：解析 `ns-v*` tag（或手动输入的发布 tag），校验版本；
 2. `boost`：由 Ubuntu runner 下载并上传固定 Boost 头文件 artifact；
-3. `build`：六个平台的矩阵——Linux x64/arm64（Ubuntu）、macOS x64/arm64、Windows
-   x64（UCRT64 GNU）与 Windows arm64（CLANGARM64 gnullvm），构建、打包、smoke 并
-   执行 `cargo package` 生成平台 `.crate`；
+3. `build` 与 `build-macos`：Linux x64/arm64（Ubuntu）、Windows x64（UCRT64 GNU）、
+   Windows arm64（CLANGARM64 gnullvm）和 macOS x64 在对应平台原生构建；macOS arm64
+   在 Intel runner 上交叉编译，smoke 完成 arm64 链接与 Mach-O 检查后执行
+   `cargo package` 生成平台 `.crate`；
 4. `package`：下载六个原生目录和六个平台 `.crate`，用
    `canonicalize-crates.py` 统一归档字节，逐个验证 manifest 哈希，运行父 crate
    测试，再用 `package-parent.py` 生成父 `.crate`，最后由

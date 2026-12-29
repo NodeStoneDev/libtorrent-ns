@@ -3,6 +3,10 @@
 # Compile and run a small C++ program against a packed platform payload. This
 # checks the packaged headers, link library, runtime loader path and NS identity
 # together before the crate is packaged.
+#
+# For a cross-compiled macOS payload set SMOKE_ARCH (for example arm64): the
+# smoke binary is compiled and linked for that architecture, and its Mach-O
+# architecture and dylib reference are verified without executing it.
 
 set -euo pipefail
 
@@ -46,15 +50,30 @@ case "$(uname -s)" in
         "$TMP/smoke.exe"
         ;;
     Darwin)
-        "$CXX" -std=c++17 -Wall -Wextra -Werror \
-            -I "$NATIVE/include" "$TMP/smoke.cpp" \
-            -L "$NATIVE/lib" -ltorrent-rasterbar \
-            -Wl,-rpath,"$NATIVE/lib" \
-            -o "$TMP/smoke"
+        # Cross-compiled payloads are link-checked here and runtime-tested on
+        # the matching architecture separately.
+        if [[ -n "${SMOKE_ARCH:-}" ]]; then
+            "$CXX" -std=c++17 -Wall -Wextra -Werror -arch "$SMOKE_ARCH" \
+                -I "$NATIVE/include" "$TMP/smoke.cpp" \
+                -L "$NATIVE/lib" -ltorrent-rasterbar \
+                -Wl,-rpath,"$NATIVE/lib" -o "$TMP/smoke"
+        else
+            "$CXX" -std=c++17 -Wall -Wextra -Werror \
+                -I "$NATIVE/include" "$TMP/smoke.cpp" \
+                -L "$NATIVE/lib" -ltorrent-rasterbar \
+                -Wl,-rpath,"$NATIVE/lib" -o "$TMP/smoke"
+        fi
         # Do not rely only on the absolute rpath: verify the packaged install
         # name resolves like a consumer that embeds the dylib in its bundle.
-        otool -L "$TMP/smoke" | grep -F 'libtorrent-rasterbar.dylib'
-        "$TMP/smoke"
+        if [[ -n "${SMOKE_ARCH:-}" ]]; then
+            lipo -archs "$TMP/smoke" | grep -qx "$SMOKE_ARCH"
+            lipo -archs "$NATIVE/lib/libtorrent-rasterbar.dylib" | grep -qx "$SMOKE_ARCH"
+            otool -arch "$SMOKE_ARCH" -L "$TMP/smoke" | grep -F 'libtorrent-rasterbar.dylib'
+            note "cross-compiled arm64 smoke binary linked; runtime check skipped on $(uname -m)"
+        else
+            otool -L "$TMP/smoke" | grep -F 'libtorrent-rasterbar.dylib'
+            "$TMP/smoke"
+        fi
         ;;
     Linux)
         "$CXX" -std=c++17 -Wall -Wextra -Werror \

@@ -249,12 +249,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      # Hosted macOS runners are serialized per account. Starting both
-      # architectures together leaves the second matrix job queued until
-      # GitHub cancels it after 15 minutes, so build x64 and arm64 in order.
-      # Use the current macOS 26 image; the older macOS 15 pools may sit
-      # queued until the hosted-runner timeout.
-      max-parallel: 1
+      # GitHub's hosted arm64 macOS pool is currently starved: jobs queue for
+      # the full 15-minute runner-acquisition limit and are canceled. Build
+      # the arm64 payload on an Intel runner instead (cross-compile, link
+      # check, and Mach-O architecture verification), where runners are
+      # available. The two jobs use the same Intel pool and can run in
+      # parallel.
+      max-parallel: 2
       matrix:
         include:
           - id: macos-x64
@@ -268,13 +269,15 @@ jobs:
             scan_flags: "-DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_SSL_PEERS -DTORRENT_USE_LIBCRYPTO -DTORRENT_USE_RTC=0 -DBOOST_ASIO_NO_DEPRECATED -DBOOST_EXCEPTION_DISABLE -DBOOST_ASIO_HAS_PTHREADS=1 -DOPENSSL_NO_SSL2 -DOPENSSL_NO_SSL3 -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_1 -DOPENSSL_NO_DTLS1"
           - id: macos-arm64
             crate: libtorrent-ns-sys-macos-arm64
-            os: macos-26
+            os: macos-26-intel
             host_os: macos
             cc: clang
             cxx: clang++
+            osx_arch: arm64
+            cross_arch: arm64
             openssl_target: darwin64-arm64-cc
             openssl_cc: clang
-            scan_flags: "-DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_SSL_PEERS -DTORRENT_USE_LIBCRYPTO -DTORRENT_USE_RTC=0 -DBOOST_ASIO_NO_DEPRECATED -DBOOST_EXCEPTION_DISABLE -DBOOST_ASIO_HAS_PTHREADS=1 -DOPENSSL_NO_SSL2 -DOPENSSL_NO_SSL3 -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_1 -DOPENSSL_NO_DTLS1"
+            scan_flags: "-arch arm64 -DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_SSL_PEERS -DTORRENT_USE_LIBCRYPTO -DTORRENT_USE_RTC=0 -DBOOST_ASIO_NO_DEPRECATED -DBOOST_EXCEPTION_DISABLE -DBOOST_ASIO_HAS_PTHREADS=1 -DOPENSSL_NO_SSL2 -DOPENSSL_NO_SSL3 -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_1 -DOPENSSL_NO_DTLS1"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -308,6 +311,8 @@ jobs:
           CC_VALUE: ${{ matrix.cc }}
           CXX_VALUE: ${{ matrix.cxx }}
           CXX_FLAGS_VALUE: ""
+          OSX_ARCH_VALUE: ${{ matrix.osx_arch }}
+          CROSS_ARCH_VALUE: ${{ matrix.cross_arch }}
           OPENSSL_TARGET_VALUE: ${{ matrix.openssl_target }}
           OPENSSL_CC_VALUE: ${{ matrix.openssl_cc }}
           SCAN_FLAGS_VALUE: ${{ matrix.scan_flags }}

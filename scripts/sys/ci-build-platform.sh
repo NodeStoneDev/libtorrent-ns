@@ -45,6 +45,7 @@ export SYS_PREFIX="${LT_PREFIX}"
 export SYS_CC="${CC_VALUE:-}"
 export SYS_CXX="${CXX_VALUE}"
 export SYS_CXX_FLAGS="${CXX_FLAGS_VALUE}"
+export SYS_OSX_ARCH="${OSX_ARCH_VALUE:-}"
 export TOOLCHAIN_PREFIX="${TOOLCHAIN_PREFIX_VALUE:-}"
 bash scripts/sys/build-libtorrent.sh
 
@@ -87,6 +88,6 @@ python scripts/sys/pack-prefix.py \
     --openssl-linkage static \
     --out "crates/platforms/${PLATFORM_ID}"
 
-CXX="${CXX_VALUE}" bash scripts/sys/smoke-native.sh "crates/platforms/${PLATFORM_ID}/native"
+CXX="${CXX_VALUE}" SMOKE_ARCH="${CROSS_ARCH_VALUE:-}" bash scripts/sys/smoke-native.sh "crates/platforms/${PLATFORM_ID}/native"
 cargo package --manifest-path crates/Cargo.toml -p "${CRATE_NAME}" --allow-dirty
 note "packaged ${CRATE_NAME} ${RELEASE_VERSION}"
