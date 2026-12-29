@@ -75,11 +75,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      # Free-plan accounts can run only one macOS runner at a time. Keep the
-      # sixth matrix entry (macos-arm64) queued behind a fast Linux job rather
-      # than starting it immediately and letting GitHub cancel it after 15
-      # minutes waiting for the macOS slot held by macos-x64.
-      max-parallel: 5
       matrix:
         include:
           - id: linux-x64
@@ -110,20 +105,6 @@ jobs:
             openssl_target: linux-aarch64
             openssl_cc: gcc
             scan_flags: "-DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_SSL_PEERS -DTORRENT_USE_LIBCRYPTO -DTORRENT_USE_RTC=0 -DBOOST_ASIO_NO_DEPRECATED -DBOOST_EXCEPTION_DISABLE -DBOOST_ASIO_HAS_PTHREADS=1 -DOPENSSL_NO_SSL2 -DOPENSSL_NO_SSL3 -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_1 -DOPENSSL_NO_DTLS1"
-          - id: macos-x64
-            crate: libtorrent-ns-sys-macos-x64
-            os: macos-15-intel
-            host_os: macos
-            shell: bash
-            msystem: ""
-            msys_bin: ""
-            toolchain_prefix: ""
-            cc: clang
-            cxx: clang++
-            cxx_flags: ""
-            openssl_target: darwin64-x86_64-cc
-            openssl_cc: clang
-            scan_flags: "-DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_SSL_PEERS -DTORRENT_USE_LIBCRYPTO -DTORRENT_USE_RTC=0 -DBOOST_ASIO_NO_DEPRECATED -DBOOST_EXCEPTION_DISABLE -DBOOST_ASIO_HAS_PTHREADS=1 -DOPENSSL_NO_SSL2 -DOPENSSL_NO_SSL3 -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_1 -DOPENSSL_NO_DTLS1"
           - id: windows-x64
             crate: libtorrent-ns-sys-windows-x64
             os: windows-2022
@@ -152,20 +133,6 @@ jobs:
             openssl_target: mingwarm64
             openssl_cc: clang
             scan_flags: "-DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_SSL_PEERS -DTORRENT_USE_LIBCRYPTO -DTORRENT_USE_RTC=0 -DBOOST_ASIO_NO_DEPRECATED -DBOOST_EXCEPTION_DISABLE -DBOOST_ASIO_ENABLE_CANCELIO -DOPENSSL_NO_SSL2 -DOPENSSL_NO_SSL3 -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_1 -DOPENSSL_NO_DTLS1"
-          - id: macos-arm64
-            crate: libtorrent-ns-sys-macos-arm64
-            os: macos-15
-            host_os: macos
-            shell: bash
-            msystem: ""
-            msys_bin: ""
-            toolchain_prefix: ""
-            cc: clang
-            cxx: clang++
-            cxx_flags: ""
-            openssl_target: darwin64-arm64-cc
-            openssl_cc: clang
-            scan_flags: "-DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_SSL_PEERS -DTORRENT_USE_LIBCRYPTO -DTORRENT_USE_RTC=0 -DBOOST_ASIO_NO_DEPRECATED -DBOOST_EXCEPTION_DISABLE -DBOOST_ASIO_HAS_PTHREADS=1 -DOPENSSL_NO_SSL2 -DOPENSSL_NO_SSL3 -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_1 -DOPENSSL_NO_DTLS1"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -276,9 +243,88 @@ jobs:
           path: crates/target/package/${{ matrix.crate }}-${{ needs.meta.outputs.version }}.crate
           if-no-files-found: error
 
+  build-macos:
+    name: Build ${{ matrix.id }}
+    needs: [meta, boost]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      # Hosted macOS runners are serialized per account. Starting both
+      # architectures together leaves the second matrix job queued until
+      # GitHub cancels it after 15 minutes, so build x64 and arm64 in order.
+      max-parallel: 1
+      matrix:
+        include:
+          - id: macos-x64
+            crate: libtorrent-ns-sys-macos-x64
+            os: macos-15-intel
+            host_os: macos
+            cc: clang
+            cxx: clang++
+            openssl_target: darwin64-x86_64-cc
+            openssl_cc: clang
+            scan_flags: "-DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_SSL_PEERS -DTORRENT_USE_LIBCRYPTO -DTORRENT_USE_RTC=0 -DBOOST_ASIO_NO_DEPRECATED -DBOOST_EXCEPTION_DISABLE -DBOOST_ASIO_HAS_PTHREADS=1 -DOPENSSL_NO_SSL2 -DOPENSSL_NO_SSL3 -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_1 -DOPENSSL_NO_DTLS1"
+          - id: macos-arm64
+            crate: libtorrent-ns-sys-macos-arm64
+            os: macos-15
+            host_os: macos
+            cc: clang
+            cxx: clang++
+            openssl_target: darwin64-arm64-cc
+            openssl_cc: clang
+            scan_flags: "-DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_SSL_PEERS -DTORRENT_USE_LIBCRYPTO -DTORRENT_USE_RTC=0 -DBOOST_ASIO_NO_DEPRECATED -DBOOST_EXCEPTION_DISABLE -DBOOST_ASIO_HAS_PTHREADS=1 -DOPENSSL_NO_SSL2 -DOPENSSL_NO_SSL3 -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_1 -DOPENSSL_NO_DTLS1"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: false
+      - name: Initialize try_signal submodule
+        run: git submodule update --init --depth 1 deps/try_signal
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install macOS build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          if ! command -v cmake >/dev/null || ! command -v ninja >/dev/null; then
+            brew install cmake ninja
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: boost-headers
+          path: dist/boost
+      - name: Build, pack, smoke test, and package (Unix)
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          PLATFORM_ID: ${{ matrix.id }}
+          CRATE_NAME: ${{ matrix.crate }}
+          HOST_OS: macos
+          MSYS_BIN: ""
+          TOOLCHAIN_PREFIX_VALUE: ""
+          CC_VALUE: ${{ matrix.cc }}
+          CXX_VALUE: ${{ matrix.cxx }}
+          CXX_FLAGS_VALUE: ""
+          OPENSSL_TARGET_VALUE: ${{ matrix.openssl_target }}
+          OPENSSL_CC_VALUE: ${{ matrix.openssl_cc }}
+          SCAN_FLAGS_VALUE: ${{ matrix.scan_flags }}
+        shell: bash
+        run: bash scripts/sys/ci-build-platform.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sys-native-${{ matrix.id }}
+          path: crates/platforms/${{ matrix.id }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sys-crate-${{ matrix.id }}
+          path: crates/target/package/${{ matrix.crate }}-${{ needs.meta.outputs.version }}.crate
+          if-no-files-found: error
+
   package:
     name: Assemble crates and release assets
-    needs: [meta, build]
+    needs: [meta, build, build-macos]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
