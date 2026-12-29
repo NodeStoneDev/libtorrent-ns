@@ -1122,6 +1122,16 @@ namespace aux {
 			// switch can be turned back on in the same session.
 			ns_enable_web_seeds,
 
+			// Nodestone: when false, tracker announces and scrapes are
+			// suppressed, including timers and explicit re-announce paths.
+			ns_enable_trackers,
+
+			// Nodestone: when true, piece payload uploads are suppressed for
+			// every torrent connection. Peer wire control traffic remains
+			// available so downloads and protocol keepalives still progress.
+			// This is an internal switch used to enforce an upload quota.
+			ns_block_upload,
+
 			max_bool_setting_internal
 		};
 

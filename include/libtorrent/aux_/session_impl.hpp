@@ -873,6 +873,7 @@ namespace aux {
 			void update_lsd();
 			void update_dht();
 			void update_ns_sources();
+			void update_ns_trackers();
 			void update_count_slow();
 			void update_dht_bootstrap_nodes();
 

@@ -3285,6 +3285,9 @@ aux::vector<download_priority_t, piece_index_t> file_to_piece_prio(
 		TORRENT_ASSERT(e == event_t::stopped || state() != torrent_status::checking_files);
 		INVARIANT_CHECK;
 
+		if (!settings().get_bool(settings_pack::ns_enable_trackers))
+			return;
+
 		if (m_trackers.empty())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
@@ -3660,6 +3663,7 @@ aux::vector<download_priority_t, piece_index_t> file_to_piece_prio(
 	{
 		TORRENT_ASSERT(is_single_thread());
 
+		if (!settings().get_bool(settings_pack::ns_enable_trackers)) return;
 		if (m_abort) return;
 		if (e != event_t::stopped && (!m_announce_to_trackers || m_paused)) return;
 
@@ -3737,6 +3741,7 @@ aux::vector<download_priority_t, piece_index_t> file_to_piece_prio(
 
 	void torrent::scrape_tracker_impl(aux::announce_entry& ae, bool user_triggered)
 	{
+		if (!settings().get_bool(settings_pack::ns_enable_trackers)) return;
 		tracker_request req;
 		if (settings().get_bool(settings_pack::apply_ip_filter_to_trackers)
 			&& m_apply_ip_filter)
@@ -4249,6 +4254,7 @@ namespace {
 			&& tracker_idx < int(m_trackers.size()))
 			|| tracker_idx == -1);
 
+		if (!settings().get_bool(settings_pack::ns_enable_trackers)) return;
 		if (is_paused()) return;
 
 		if (tracker_idx == -1)
@@ -4309,6 +4315,7 @@ namespace {
 	void torrent::force_tracker_request_url(time_point const t, std::string const& url
 		, reannounce_flags_t const flags)
 	{
+		if (!settings().get_bool(settings_pack::ns_enable_trackers)) return;
 		if (is_paused()) return;
 		aux::announce_entry* e = m_trackers.find_tracker(url);
 		if (e == nullptr)
@@ -11277,6 +11284,11 @@ namespace {
 
 	void torrent::update_tracker_timer(time_point32 const now)
 	{
+		if (!settings().get_bool(settings_pack::ns_enable_trackers))
+		{
+			m_tracker_timer.cancel();
+			return;
+		}
 		TORRENT_ASSERT(is_single_thread());
 		if (!m_announcing)
 		{
@@ -11507,6 +11519,34 @@ namespace {
 
 		if (m_ses.has_lsd())
 			m_ses.prioritize_lsd(shared_from_this());
+	}
+
+	void torrent::ns_trackers_changed()
+	{
+		TORRENT_ASSERT(is_single_thread());
+		if (!settings().get_bool(settings_pack::ns_enable_trackers))
+		{
+			// Drop the announcing state as well as the timer. Keeping the
+			// state alive across a disable leaves tracker entries in their
+			// previous backoff/updating state and can stall the next announce.
+			// stop_announcing() cannot emit a stopped event here because the
+			// setting has already been applied as false.
+			stop_announcing();
+			return;
+		}
+		// Restart from a clean tracker state. A torrent under file checking
+		// or explicitly paused will be started by the normal transition path.
+		if (m_announcing)
+		{
+			// A torrent created while tracking was disabled has m_announcing
+			// set but never sent a request. Reset any old tracker schedule so
+			// the first enabled announce is immediate.
+			m_trackers.reset();
+			announce_with_tracker(event_t::none, true);
+			return;
+		}
+		if (state() == torrent_status::checking_files || is_paused()) return;
+		start_announcing();
 	}
 
 	void torrent::stop_announcing()

@@ -630,6 +630,7 @@ namespace libtorrent::aux {
 		bool ns_scheduler_apply(peer_connection& c);
 		void ns_sync_web_seed_group(web_seed_t* web);
 		void ns_sources_changed();
+		void ns_trackers_changed();
 
 		std::string name() const;
 		aux::allocation_slot name_idx(aux::stack_allocator& a);

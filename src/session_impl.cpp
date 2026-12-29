@@ -3485,7 +3485,11 @@ retry:
 
 		peer_class* pc = m_classes.at(c);
 		if (pc == nullptr) return;
-		if (limit <= 0) limit = 0;
+		if (channel == peer_connection::upload_channel && limit == -1)
+		{
+			// Nodestone hard-block sentinel; only valid for uploads.
+		}
+		else if (limit <= 0) limit = 0;
 		else limit = std::min(limit, std::numeric_limits<int>::max() - 1);
 		pc->channel[channel].throttle(limit);
 	}
@@ -5812,6 +5816,15 @@ retry:
 		// connections but keep their source lists and scheduler state.
 		for (auto const& t : m_torrents)
 			t->ns_sources_changed();
+	}
+
+	void session_impl::update_ns_trackers()
+	{
+		// Nodestone: apply the tracker switch immediately to existing
+		// torrents. Disabling cancels timers and suppresses all announce,
+		// scrape and explicit re-announce paths; enabling resumes scheduling.
+		for (auto const& t : m_torrents)
+			t->ns_trackers_changed();
 	}
 
 	void session_impl::update_dht_bootstrap_nodes()

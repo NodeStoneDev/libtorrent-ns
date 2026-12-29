@@ -5346,6 +5346,11 @@ namespace {
 	void peer_connection::fill_send_buffer()
 	{
 		TORRENT_ASSERT(is_single_thread());
+		// Nodestone: keep queueing piece requests and the peer wire alive, but
+		// do not read or send piece payloads while piece uploads are blocked.
+		// second_tick() calls this again, so queued requests resume as soon
+		// as the block is lifted.
+		if (m_settings.get_bool(settings_pack::ns_block_upload)) return;
 #if TORRENT_USE_ASSERTS
 		TORRENT_ASSERT(!m_iterating_requests);
 		m_iterating_requests = true;
@@ -5723,6 +5728,10 @@ namespace {
 #endif
 
 		m_reading_bytes -= r.length;
+
+		// Nodestone: a block may be enabled while reads are in flight. Drop
+		// only the payload; protocol messages continue through the normal path.
+		if (m_settings.get_bool(settings_pack::ns_block_upload)) return;
 
 		auto t = m_torrent.lock();
 		if (error)

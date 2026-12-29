@@ -224,6 +224,8 @@ namespace {
 		SET(apply_filter_to_dht, true, nullptr),
 		SET(ns_enable_peers, true, &session_impl::update_ns_sources),
 		SET(ns_enable_web_seeds, true, &session_impl::update_ns_sources),
+		SET(ns_enable_trackers, true, &session_impl::update_ns_trackers),
+		SET(ns_block_upload, false, nullptr),
 	}});
 
 	CONSTEXPR_SETTINGS
