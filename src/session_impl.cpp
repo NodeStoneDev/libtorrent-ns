@@ -155,6 +155,42 @@ namespace {
 #include <winerror.h>
 #endif
 
+#if defined TORRENT_WINDOWS && defined TORRENT_USE_OPENSSL && !defined TORRENT_WINRT
+namespace {
+
+// Import every certificate in a Windows certificate store into the OpenSSL
+// store the SSL context already uses.
+//
+// The store is opened read-only on purpose. CertOpenSystemStoreA() asks for
+// read/write access, returns NULL with ERROR_ACCESS_DENIED (5) under a
+// restricted or non-interactive token, and this import is best effort, so the
+// failure is silent: the session then trusts nothing the system knows about.
+// Two stores are walked because a certificate installed "for the current user"
+// only lives in the user's ROOT, while a machine image usually has it in the
+// machine ROOT.
+void import_windows_root_store(X509_STORE* store, DWORD location)
+{
+	HCERTSTORE const system_store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+		location | CERT_STORE_READONLY_FLAG, L"ROOT");
+	if (system_store == nullptr) return;
+
+	CERT_CONTEXT const* ctx = nullptr;
+	while ((ctx = CertEnumCertificatesInStore(system_store, ctx)) != nullptr)
+	{
+		unsigned char const* cert_ptr = reinterpret_cast<unsigned char const*>(ctx->pbCertEncoded);
+		X509* x509 = d2i_X509(nullptr, &cert_ptr, ctx->cbCertEncoded);
+		if (!x509) continue;
+		X509_STORE_add_cert(store, x509);
+		X509_free(x509);
+	}
+	// CertEnumCertificatesInStore() releases the last context it returned when
+	// it returns NULL, so the loop must not free it afterwards.
+	CertCloseStore(system_store, 0);
+}
+
+} // namespace
+#endif
+
 using namespace std::placeholders;
 
 #ifdef BOOST_NO_EXCEPTIONS
@@ -606,23 +642,10 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 		if (own_store) store = X509_STORE_new();
 		if (store)
 		{
-			HCERTSTORE system_store = CertOpenSystemStoreA(0, "ROOT");
-			// this is best effort
-			if (system_store)
-			{
-				CERT_CONTEXT const* ctx = nullptr;
-				while ((ctx = CertEnumCertificatesInStore(system_store, ctx)) != nullptr)
-				{
-					unsigned char const* cert_ptr = reinterpret_cast<unsigned char const*>(ctx->pbCertEncoded);
-					X509* x509 = d2i_X509(nullptr, &cert_ptr, ctx->cbCertEncoded);
-					// this is best effort
-					if (!x509) continue;
-					X509_STORE_add_cert(store, x509);
-					X509_free(x509);
-				}
-				CertFreeCertificateContext(ctx);
-				CertCloseStore(system_store, 0);
-			}
+			// this is best effort, but both stores are visited: a certificate
+			// installed for the current user is not in the machine store.
+			import_windows_root_store(store, CERT_SYSTEM_STORE_LOCAL_MACHINE);
+			import_windows_root_store(store, CERT_SYSTEM_STORE_CURRENT_USER);
 		}
 
 		if (own_store && store) SSL_CTX_set_cert_store(ssl_ctx, store);
