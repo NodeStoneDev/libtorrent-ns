@@ -100,17 +100,25 @@ def main() -> int:
             candidate = Path(candidate_text).resolve()
             relative = candidate.relative_to(boost_root)
         except (OSError, ValueError):
-            # Clang on Windows may print native drive paths while the MSYS
-            # Python process sees POSIX-style roots. Match the boost/ suffix
-            # against the pinned tree when the direct path form differs.
+            # Compilers on Windows may print native drive paths while the
+            # MSYS Python process sees POSIX-style roots. Try every suffix
+            # beginning with boost/ against the pinned tree instead of
+            # guessing where the printed path's prefix ends.
             normalized = candidate_text.replace("\\", "/")
-            marker = "/boost/"
-            index = normalized.find(marker)
-            if index >= 0:
-                relative = Path(normalized[index + 1 :])
-            elif normalized.startswith("boost/"):
-                relative = Path(normalized)
-            else:
+            parts = [
+                piece
+                for piece in normalized.split("/")
+                if piece not in {"", ".", ".."}
+            ]
+            relative = None
+            for index, piece in enumerate(parts):
+                if piece.lower() != "boost":
+                    continue
+                candidate_relative = Path(*parts[index:])
+                if (boost_root / candidate_relative).is_file():
+                    relative = candidate_relative
+                    break
+            if relative is None:
                 continue
             candidate = boost_root / relative
         if relative.parts and relative.parts[0] == "boost" and candidate.is_file():
