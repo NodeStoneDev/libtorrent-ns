@@ -19,18 +19,19 @@ Windows 只支持 GNU/gnullvm 环境；`target_env = "msvc"` 会得到明确的�
 
 ## 使用
 
-将主 crate 作为构建依赖，让 Cargo 自动选择对应平台 crate，并在下游 `build.rs` 中读取
-Cargo 注入的 `DEP_LIBTORRENT_NS_SYS_*` 元数据：
+将主 crate 放入普通 `[dependencies]`，让 Cargo 自动选择对应平台 crate，并在下游
+`build.rs` 中读取 Cargo 注入的 `DEP_LIBTORRENT_NS_SYS_*` 元数据。Cargo 只向依赖了
+`links` crate 的包的构建脚本导出 `DEP_*`；放进 `[build-dependencies]` 不会得到这些变量。
 
 ```toml
-[build-dependencies]
+[dependencies]
 libtorrent-ns-sys = "=2.1.3-ns.1"
 ```
 
 ```rust
 fn main() {
     let prefix = std::env::var("DEP_LIBTORRENT_NS_SYS_PREFIX").unwrap();
-    let include = std::env::var("DEP_LIBTORRENT_NS_SYS_INCLUDE_DIR").unwrap();
+    let include = std::env::var("DEP_LIBTORRENT_NS_SYS_INCLUDE").unwrap();
     let lib_dir = std::env::var("DEP_LIBTORRENT_NS_SYS_LIB_DIR").unwrap();
     let release = std::env::var("DEP_LIBTORRENT_NS_SYS_RELEASE").unwrap();
     println!("cargo:rerun-if-env-changed=DEP_LIBTORRENT_NS_SYS_PREFIX");
@@ -38,9 +39,10 @@ fn main() {
 }
 ```
 
-可用的元数据键为 `PREFIX`、`INCLUDE_DIR`、`LIB_DIR`、`BIN_DIR`、`RELEASE`、
-`UPSTREAM_VERSION`、`NS_ABI`、`TRIM_LEVEL`、`COMMIT`、`SOURCE` 和 `TARGET`。父 crate 的
-Rust 常量也暴露同一组值，但下游构建脚本应优先读取 `DEP_*` 环境变量。Windows 原生库依赖
+可用的元数据键为 `PREFIX`、`INCLUDE`、`LIB_DIR`、`RELEASE`、`UPSTREAM_VERSION`、`NS_ABI`、
+`TRIM_LEVEL`、`COMMIT`、`SOURCE` 和 `TARGET`。父 crate 的 Rust 常量使用 `INCLUDE_DIR`、
+`BIN_DIR` 等名称，与构建脚本的 `DEP_*` 键并不完全相同；下游构建脚本应读取上文列出的
+`DEP_*` 环境变量（没有 `DEP_LIBTORRENT_NS_SYS_INCLUDE_DIR` 或 `..._BIN_DIR`）。Windows 原生库依赖
 `bin/` 中的运行时 DLL；使用动态库的程序或测试需要把该目录加入运行时搜索路径。
 
 ## 原生负载
