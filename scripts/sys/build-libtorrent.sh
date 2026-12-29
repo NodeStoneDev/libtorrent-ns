@@ -59,7 +59,6 @@ cmake_args=(
     -Dbuild_examples=OFF
     -Dbuild_tools=OFF
     -Dpython-bindings=OFF
-    -Ddeprecated-functions=OFF
     -DOPENSSL_ROOT_DIR="$OPENSSL"
     -DOPENSSL_USE_STATIC_LIBS=ON
     -DBOOST_ROOT="$(native_path "$(dirname "$BOOST_INCLUDE")")"

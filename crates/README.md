@@ -38,7 +38,7 @@ cargo fmt --manifest-path crates/Cargo.toml --all
 - libtorrent-ns：`scripts/sys/build-libtorrent.sh` 读取 `SYS_WORK`、`SYS_PREFIX`、
   `BOOST_INCLUDE`、`OPENSSL_PREFIX`、可选的 `TOOLCHAIN_PREFIX`、`SYS_CC`、`SYS_CXX` 和
   `SYS_CXX_FLAGS`。固定使用 Ninja、`MinSizeRel`、共享 libtorrent 和 trim level `0`，
-  禁用上游测试、示例、工具、Python 绑定、webtorrent 与 deprecated-functions。
+  禁用上游测试、示例、工具、Python 绑定与 webtorrent；保留 deprecated-functions 以匹配 ABI 2。
   checkout 必须先初始化 `deps/try_signal` 子模块。
 
 ### 打包一个平台
