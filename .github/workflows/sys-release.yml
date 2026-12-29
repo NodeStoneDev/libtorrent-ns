@@ -342,13 +342,24 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: sys-native-*
-          path: .
-          merge-multiple: true
+          path: dist/native
       - uses: actions/download-artifact@v4
         with:
           pattern: sys-crate-*
           path: dist/crates
           merge-multiple: true
+      - name: Stage built platform crates for verification
+        run: |
+          set -euo pipefail
+          for dir in dist/native/sys-native-*; do
+            name="${dir##*/}"
+            id="${name#sys-native-}"
+            [[ -d "crates/platforms/${id}" && -f "${dir}/native/share/libtorrent-ns/manifest.json" ]] \
+              || { echo "incomplete native artifact: ${name}"; exit 1; }
+            rm -rf "crates/platforms/${id}"
+            mv "${dir}" "crates/platforms/${id}"
+          done
+          test "$(find crates/platforms -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 6
       - name: Verify platform crates and parent metadata
         env:
           RELEASE_VERSION: ${{ needs.meta.outputs.version }}
