@@ -41,6 +41,10 @@ namespace libtorrent::aux {
 		std::vector<char> buffer;
 	};
 
+	// true if both paths name the same directory, even when spelled
+	// differently, e.g. through a symlink or with "." and ".." elements
+	TORRENT_EXTRA_EXPORT bool same_directory(std::string const& lhs, std::string const& rhs);
+
 	// moves the files in file_storage f from ``save_path`` to
 	// ``destination_save_path`` according to the rules defined by ``flags``.
 	// returns the status code and the new save_path.
@@ -80,12 +84,15 @@ namespace libtorrent::aux {
 		, storage_error& ec);
 
 	// given the save_path, stat all files on file_storage until one exists. If a
-	// file exists, return true, otherwise return false.
-	TORRENT_EXTRA_EXPORT bool has_any_file(
-		filenames const& fs
-		, std::string const& save_path
-		, stat_cache& cache
-		, storage_error& ec);
+	// file or the part file (part_file_path) exists, return true, otherwise
+	// return false. Pad files are ignored. A file that can't be stat'ed does not
+	// end the search. The first such error is reported in ec, if no file was
+	// found.
+	TORRENT_EXTRA_EXPORT bool has_any_file(filenames const& fs,
+		std::string const& save_path,
+		std::string const& part_file_path,
+		stat_cache& cache,
+		storage_error& ec);
 
 	TORRENT_EXTRA_EXPORT int read_zeroes(span<char> bufs);
 

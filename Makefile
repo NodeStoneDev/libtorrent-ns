@@ -928,6 +928,7 @@ TEST_SOURCES = \
   test_copy_file.cpp \
   test_crc32.cpp \
   test_create_torrent.cpp \
+  test_deferred_handler.cpp \
   test_dht.cpp \
   test_dht_storage.cpp \
   test_direct_dht.cpp \
@@ -1124,6 +1125,7 @@ TEST_TORRENTS = \
   string.torrent \
   symlink1.torrent \
   symlink2.torrent \
+  symlink_hop_limit.torrent \
   symlink_zero_size.torrent \
   symlink_filtered_path.torrent \
   unaligned_pieces.torrent \

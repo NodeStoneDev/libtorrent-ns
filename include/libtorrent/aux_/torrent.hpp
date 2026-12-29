@@ -80,6 +80,7 @@ see LICENSE file.
 #include "libtorrent/web_seed_entry.hpp"
 #include "libtorrent/aux_/ns_scheduler.hpp"
 #include "libtorrent/ns_diagnostics.hpp"
+#include "libtorrent/torrent_flags.hpp"
 
 #if TORRENT_USE_RTC
     #include "libtorrent/aux_/rtc_signaling.hpp"
@@ -98,6 +99,29 @@ namespace libtorrent::aux {
 	struct bt_peer_connection;
 
 	using web_seed_flag_t = flags::bitfield_flag<std::uint8_t, struct web_seed_flag_tag>;
+
+	// these are free functions, rather than torrent members, so that the
+	// policy can be evaluated from add_torrent_params before the torrent
+	// exists. See torrent_flags::allow_i2p_peers.
+	inline bool i2p_peers_allowed(torrent_flags_t const flags)
+	{
+		if (flags & (torrent_flags::allow_i2p_peers | torrent_flags::allow_clearnet_peers))
+			return bool(flags & torrent_flags::allow_i2p_peers);
+		return true;
+	}
+
+	inline bool clearnet_peers_allowed(
+		torrent_flags_t const flags, bool const i2p_torrent, bool const allow_i2p_mixed)
+	{
+		if (flags & (torrent_flags::allow_i2p_peers | torrent_flags::allow_clearnet_peers))
+			return bool(flags & torrent_flags::allow_clearnet_peers);
+		return !i2p_torrent || allow_i2p_mixed;
+	}
+
+	// whether the torrent described by p is an i2p torrent, for automatic
+	// mode. A tracker URL on i2p is enough, so a caller that only fills in
+	// trackers doesn't get a torrent that talks to clearnet peers
+	TORRENT_EXTRA_EXPORT bool is_i2p_torrent(add_torrent_params const& p);
 
 	// internal
 	enum class waste_reason
@@ -892,7 +916,9 @@ namespace libtorrent::aux {
 		torrent_peer* add_peer(tcp::endpoint const& adr
 			, peer_source_flags_t source, pex_flags_t flags = {});
 		bool ban_peer(torrent_peer* tp);
-		// returns false if the port was not accepted
+		// returns false if the port was not accepted, or if it duplicates
+		// another peer's endpoint, in which case p's connection has been
+		// disconnected and p erased
 		bool update_peer_port(int port, torrent_peer* p, peer_source_flags_t src);
 		void set_seed(torrent_peer* p, bool s);
 		void set_upload_only(torrent_peer* p, bool s);
@@ -1166,20 +1192,19 @@ namespace libtorrent::aux {
 		void on_i2p_resolve(
 			error_code const& ec, char const* dest, peer_source_flags_t source, pex_flags_t flags);
 		void add_i2p_peer(sha256_hash const& dest, peer_source_flags_t source, pex_flags_t flags);
+		void resolve_i2p_peer(sha256_hash const& dest_hash);
+		void on_i2p_peer_resolve(
+			error_code const& ec, char const* dest, sha256_hash const& dest_hash);
 		bool is_i2p() const { return m_i2p; }
-
-		// returns true if this tracker is compatible with the torrent's
-		// i2p mode. Used to keep announce_with_tracker() and
-		// update_tracker_timer() in sync about which trackers will be
-		// contacted. If they disagree, the timer may schedule an immediate
-		// re-announce for a tracker that announce_with_tracker() will then
-		// skip, causing a CPU spin.
-		bool i2p_compatible_tracker(aux::announce_entry const& ae) const;
 #else
 		bool is_i2p() const { return false; }
 #endif
 
-		// combines i2p-mixing policy (when enabled) with URL-scheme
+		// the effective peer network policy. See torrent_flags::allow_i2p_peers
+		bool allow_i2p_peers() const;
+		bool allow_clearnet_peers() const;
+
+		// combines the peer network policy with URL-scheme
 		// support. update_tracker_timer() and announce_with_tracker() must
 		// agree on this, or a tracker that's always skipped can still pull
 		// the timer back to "now", spinning the CPU.
@@ -1358,10 +1383,6 @@ namespace libtorrent::aux {
 
 		void post_trackers();
 		std::vector<lt::announce_entry> trackers() const;
-
-		// refreshes all trackers' endpoints and re-enables them, giving
-		// disabled ones one more chance of being tried
-		void on_listen_sockets_changed();
 
 		void replace_trackers(std::vector<lt::announce_entry> const& urls);
 
@@ -1561,6 +1582,7 @@ namespace libtorrent::aux {
 		void update_tracker_timer(time_point32 now);
 
 		void on_tracker_announce(error_code const& ec);
+		void on_tracker_failure_reannounce(bool high_priority);
 
 #ifndef TORRENT_DISABLE_DHT
 		static void on_dht_announce_response_disp(std::weak_ptr<torrent> t
@@ -1594,7 +1616,7 @@ namespace libtorrent::aux {
 		storage_holder m_storage;
 
 #ifdef TORRENT_SSL_PEERS
-		std::unique_ptr<ssl::context> m_ssl_ctx;
+		std::shared_ptr<ssl::context> m_ssl_ctx;
 
 		bool verify_peer_cert(bool const preverified, ssl::verify_context& ctx);
 
@@ -1799,8 +1821,14 @@ namespace libtorrent::aux {
 		// issued a hash job for
 		piece_index_t m_checking_piece{0};
 
-		// the number of pieces we completed the check of
-		piece_index_t m_num_checked_pieces{0};
+		// pieces with an outstanding hash job while checking, including jobs
+		// from an abandoned pass. Jobs may complete out of order, so pieces
+		// below m_checking_piece aren't necessarily checked
+		typed_bitfield<piece_index_t> m_hashing_pieces;
+
+		// m_hashing_pieces.count(), kept separately since it's needed for every
+		// hashed piece
+		int m_num_hashing_pieces = 0;
 
 		// bumped every time the picker is reset for a fresh check
 		// (force_recheck(), handle_inconsistent_hashes()). in-flight disk
@@ -1850,6 +1878,17 @@ namespace libtorrent::aux {
 		// kick out these connections when we get incoming
 		// connections (if we've reached the connection limit)
 		std::uint16_t m_num_connecting = 0;
+
+#if TORRENT_USE_I2P
+		// the number of i2p peer destination lookups we're waiting for. They
+		// share the session's SAM connection, which handles one lookup at a time
+		std::uint8_t m_pending_i2p_lookups = 0;
+
+		// lookups of unknown destinations can take long, and peers may
+		// introduce arbitrary ones. Limiting the lookups per torrent keeps one
+		// torrent from holding up every other lookup on the SAM connection
+		static constexpr int max_pending_i2p_lookups = 4;
+#endif
 
 		// this is the peer id we generate when we add the torrent. Peers won't
 		// use this (they generate their own peer ids) but this is used in case
@@ -1901,7 +1940,10 @@ namespace libtorrent::aux {
 		// for a reannounce
 		std::int8_t m_waiting_tracker = 0;
 
-// ----
+		// coalesces the re-announces triggered by tracker failures
+		aux::deferred_handler m_deferred_reannounce;
+
+		// ----
 
 		// in case the piece picker hasn't been constructed
 		// when this settings is set, this variable will keep
@@ -1937,6 +1979,12 @@ namespace libtorrent::aux {
 		bool m_enable_lsd:1;
 
 		bool m_i2p:1;
+
+		// the explicit torrent_flags::allow_i2p_peers and
+		// allow_clearnet_peers flags, fixed when the torrent is added. When
+		// both are false the policy is derived from m_i2p and allow_i2p_mixed.
+		bool m_allow_i2p_peers_flag:1;
+		bool m_allow_clearnet_peers_flag:1;
 
 		// set once at construct_storage() time when disable_v1_hashes is
 		// enabled. locked in at that point so that changing the setting later

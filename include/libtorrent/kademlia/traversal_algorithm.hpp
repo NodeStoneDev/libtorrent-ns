@@ -57,8 +57,8 @@ struct TORRENT_EXTRA_EXPORT traversal_algorithm
 	void resort_result(observer*);
 	void add_entry(node_id const& id, udp::endpoint const& addr, observer_flags_t flags);
 
-	// returns true if addr is blocked by the DHT IP filter, i.e.
-	// settings_pack::apply_filter_to_dht is enabled and the observer's IP
+	// returns true if addr has port 0, or is blocked by the DHT IP filter,
+	// i.e. settings_pack::apply_filter_to_dht is enabled and the observer's IP
 	// filter blocks it. add_entry() does not perform this check itself;
 	// callers are expected to have filtered addr first
 	bool filtered(udp::endpoint const& addr) const;
@@ -124,7 +124,7 @@ private:
 	std::int8_t m_branch_factor = 3;
 	// the number of elements at the beginning of m_results that are sorted by
 	// node_id.
-	std::int8_t m_sorted_results = 0;
+	std::int16_t m_sorted_results = 0;
 	std::int16_t m_responses = 0;
 	std::int16_t m_timeouts = 0;
 

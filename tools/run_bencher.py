@@ -12,11 +12,11 @@
 import argparse
 import json
 import os
-import platform
 import shutil
 import subprocess
 import sys
 import tempfile
+from typing import Any
 
 # The cache geometry is fixed, rather than detected from the host, so the
 # counts don't depend on which machine the benchmarks run on
@@ -53,7 +53,13 @@ def parse_dump(path: str) -> dict[str, int]:
     return dict(zip(events, totals))
 
 
-PRIMARY_MEASURES = {"estimated-cycles"}
+PRIMARY_MEASURES = {"cycles"}
+
+# a benchmark this cheap per iteration is dominated by a handful of simulated
+# cache and branch misses, which depend on where code and data happen to
+# land, rather than on the code being measured. Such benchmarks should do
+# more work per iteration
+MIN_CYCLES = 10000
 
 
 def main() -> int:
@@ -62,41 +68,52 @@ def main() -> int:
     parser.add_argument("--details", required=True, help="BMF file for the rest")
     args = parser.parse_args()
 
-    with tempfile.TemporaryDirectory() as out_dir:
-        out_file = os.path.join(out_dir, "callgrind.out")
-        valgrind = shutil.which("valgrind")
-        if valgrind is None:
-            print("valgrind not found", file=sys.stderr)
-            return 1
-        # the simulated cache and branch predictor are indexed by virtual
-        # address, so ASLR and the size of the environment (which shifts the
-        # initial stack) would otherwise make the miss counts vary between runs
-        proc = subprocess.run(
-            [
-                "setarch",
-                platform.machine(),
-                "-R",
-                "env",
-                "-i",
-                valgrind,
-                *VALGRIND_ARGS,
-                f"--callgrind-out-file={out_file}",
-                "./bencher",
-            ],
-            stdout=subprocess.PIPE,
-            text=True,
-        )
-        if proc.returncode != 0:
-            print(f"bencher failed with exit code {proc.returncode}", file=sys.stderr)
-            return 1
-        manifest = json.loads(proc.stdout)
+    valgrind = shutil.which("valgrind")
+    if valgrind is None:
+        print("valgrind not found", file=sys.stderr)
+        return 1
+    num_groups = int(
+        subprocess.run(
+            ["./bencher"], stdout=subprocess.PIPE, text=True, check=True
+        ).stdout
+    )
 
-        # callgrind writes the Nth dump to <out_file>.N
-        dumps = {e["dump"]: parse_dump(f"{out_file}.{e['dump']}") for e in manifest}
+    # every benchmark group runs in a process of its own, so its heap layout
+    # doesn't depend on the other groups
+    results: list[tuple[dict[str, Any], dict[str, int]]] = []
+    with tempfile.TemporaryDirectory() as out_dir:
+        for group in range(num_groups):
+            out_file = os.path.join(out_dir, f"callgrind.{group}.out")
+            # the simulated cache and branch predictor are indexed by virtual
+            # address, and the size of the environment and the arguments
+            # shifts the initial stack, so the group index has a fixed
+            # width. valgrind places the program itself, so ASLR doesn't
+            # apply
+            proc = subprocess.run(
+                [
+                    "env",
+                    "-i",
+                    valgrind,
+                    *VALGRIND_ARGS,
+                    f"--callgrind-out-file={out_file}",
+                    "./bencher",
+                    f"{group:03}",
+                ],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            if proc.returncode != 0:
+                print(
+                    f"bencher group {group} failed with exit code {proc.returncode}",
+                    file=sys.stderr,
+                )
+                return 1
+            # callgrind writes the Nth dump to <out_file>.N
+            for entry in json.loads(proc.stdout):
+                results.append((entry, parse_dump(f"{out_file}.{entry['dump']}")))
 
     bmf = {}
-    for entry in manifest:
-        c = dumps[entry["dump"]]
+    for entry, c in results:
         n = entry["iterations"]
         instructions = c["Ir"]
         l1_misses = c["I1mr"] + c["D1mr"] + c["D1mw"]
@@ -109,12 +126,26 @@ def main() -> int:
             + BRANCH_MISS_COST * branch_misses
         )
         bmf[entry["name"]] = {
-            "estimated-cycles": {"value": cycles / n},
+            "cycles": {"value": cycles / n},
             "instructions": {"value": instructions / n},
             "l1-misses": {"value": l1_misses / n},
             "ll-misses": {"value": ll_misses / n},
             "branch-misses": {"value": branch_misses / n},
         }
+
+    too_small = [
+        (name, ms["cycles"]["value"])
+        for name, ms in bmf.items()
+        if ms["cycles"]["value"] < MIN_CYCLES
+    ]
+    for name, cycles in too_small:
+        print(
+            f"benchmark too small: {name}: {cycles:.0f} cycles per"
+            f" iteration, the minimum is {MIN_CYCLES}",
+            file=sys.stderr,
+        )
+    if too_small:
+        return 1
 
     for path, primary in ((args.primary, True), (args.details, False)):
         subset = {

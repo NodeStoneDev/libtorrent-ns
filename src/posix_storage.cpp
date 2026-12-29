@@ -283,32 +283,13 @@ posix_storage::~posix_storage()
 	bool posix_storage::has_any_file(storage_error& error)
 	{
 		m_stat_cache.reserve(files().num_files());
-
-		if (aux::has_any_file(names(), m_save_path, m_stat_cache, error))
-			return true;
-
-		if (error)
-			return false;
-
-		file_status s;
-		stat_file(combine_path(m_part_file_dir.empty() ? m_save_path
-													   : combine_path(m_save_path, m_part_file_dir),
-					  m_part_file_name),
-			&s,
-			error.ec);
-		if (!error)
-			return true;
-
-		// the part file not existing is expected
-		if (error.ec == boost::system::errc::no_such_file_or_directory)
-			error.ec.clear();
-
-		if (error)
-		{
-			error.file(torrent_status::error_file_partfile);
-			error.operation = operation_t::file_stat;
-		}
-		return false;
+		return aux::has_any_file(names(),
+			m_save_path,
+			combine_path(
+				m_part_file_dir.empty() ? m_save_path : combine_path(m_save_path, m_part_file_dir),
+				m_part_file_name),
+			m_stat_cache,
+			error);
 	}
 
 	bool posix_storage::verify_resume_data(add_torrent_params const& rd
@@ -446,11 +427,11 @@ posix_storage::~posix_storage()
 #endif
 
 #ifdef TORRENT_WINDOWS
-		FILE* f = ::_wfopen(convert_to_native_path_string(fn).c_str(), mode_str);
+		file_pointer f(::_wfopen(convert_to_native_path_string(fn).c_str(), mode_str));
 #else
-		FILE* f = std::fopen(fn.c_str(), mode_str);
+		file_pointer f(std::fopen(fn.c_str(), mode_str));
 #endif
-		if (f == nullptr)
+		if (!f)
 		{
 			ec.ec.assign(errno, generic_category());
 
@@ -484,11 +465,11 @@ posix_storage::~posix_storage()
 				// reading and writing, but doesn't create the file. "w+" creates
 				// the file and truncates it
 #ifdef TORRENT_WINDOWS
-				f = ::_wfopen(convert_to_native_path_string(fn).c_str(), L"wb+");
+				f = file_pointer(::_wfopen(convert_to_native_path_string(fn).c_str(), L"wb+"));
 #else
-				f = std::fopen(fn.c_str(), "wb+");
+				f = file_pointer(std::fopen(fn.c_str(), "wb+"));
 #endif
-				if (f == nullptr)
+				if (!f)
 				{
 					ec.ec.assign(errno, generic_category());
 					ec.file(idx);
@@ -506,7 +487,7 @@ posix_storage::~posix_storage()
 
 		if (offset != 0)
 		{
-			if (portable_fseeko(f, offset, SEEK_SET) != 0)
+			if (portable_fseeko(f.file(), offset, SEEK_SET) != 0)
 			{
 				ec.ec.assign(errno, generic_category());
 				ec.file(idx);
@@ -515,7 +496,7 @@ posix_storage::~posix_storage()
 			}
 		}
 
-		return file_pointer{f};
+		return f;
 	}
 
 	bool posix_storage::use_partfile(file_index_t const index) const

@@ -27,6 +27,7 @@ see LICENSE file.
 #include "libtorrent/aux_/piece_picker.hpp"
 #include "libtorrent/hex.hpp" // to_hex
 #include "libtorrent/hasher.hpp"
+#include "libtorrent/aux_/merkle.hpp"
 #include "libtorrent/write_resume_data.hpp" // write_torrent_file
 #include "libtorrent/session.hpp"
 #include "libtorrent/alert_types.hpp"
@@ -1404,6 +1405,26 @@ void sanity_check(std::shared_ptr<torrent_info const> const& ti)
 }
 }
 
+TORRENT_TEST(symlink_hop_limit)
+{
+	// a chain of 12 symlinks, each one's target using the next as a
+	// directory hop, landing on a real 11-level-deep directory tower.
+	// Hops needed to fully resolve symlink i (0-indexed, root = 0) is
+	// (11 - i); with limit of 8, index 3 (needs exactly 8 hops) resolves for
+	// real, index 2 (needs 9) doesn't and is left self-pointing instead
+	std::string const root_dir = parent_path(current_working_directory());
+	std::string const filename =
+		combine_path(combine_path(root_dir, "test_torrents"), "symlink_hop_limit.torrent");
+
+	auto atp = load_torrent_file(filename);
+	TEST_EQUAL(atp.ti->num_files(), 14);
+	TEST_EQUAL(
+		atp.ti->layout().symlink(file_index_t{4}) != atp.ti->layout().file_path(file_index_t{4}),
+		true);
+	TEST_EQUAL(
+		atp.ti->layout().symlink(file_index_t{3}), atp.ti->layout().file_path(file_index_t{3}));
+}
+
 TORRENT_TEST(parse_torrents)
 {
 	// test torrent parsing
@@ -1777,6 +1798,42 @@ TORRENT_TEST(resolve_duplicates)
 {
 	for (auto const& t : test_cases)
 		test_resolve_duplicates(t);
+}
+
+// every file that has to be renamed counts against max_duplicate_filenames,
+// also when the first name we try is free
+TORRENT_TEST(resolve_duplicates_limit)
+{
+	std::vector<lt::create_file_entry> fs;
+	for (auto const name : {"test/a", "test/A", "test/b", "test/B", "test/c", "test/C"})
+	{
+		fs.emplace_back(name, 0x4000);
+	}
+
+	lt::create_torrent t(std::move(fs), 0x4000, create_torrent::v1_only);
+
+	for (auto const i : t.piece_range())
+		t.set_hash(i, sha1_hash::max());
+
+	std::vector<char> const buf = t.generate_buf();
+
+	{
+		error_code ec;
+		load_torrent_limits cfg;
+		cfg.max_duplicate_filenames = 3;
+		auto const atp = load_torrent_buffer(buf, ec, cfg);
+		TEST_CHECK(!ec);
+		TEST_CHECK(atp.ti);
+		TEST_EQUAL(atp.renamed_files.size(), 3);
+	}
+
+	{
+		error_code ec;
+		load_torrent_limits cfg;
+		cfg.max_duplicate_filenames = 2;
+		load_torrent_buffer(buf, ec, cfg);
+		TEST_EQUAL(ec, errors::too_many_duplicate_filenames);
+	}
 }
 
 namespace {
@@ -2369,4 +2426,36 @@ TORRENT_TEST(write_torrent_file_incomplete_tree)
 		write_torrent_file(keep_merkle_trees(atp, {}), write_flags::allow_missing_piece_layer);
 	TEST_CHECK(none["piece layers"].dict().empty());
 	TEST_CHECK(none["info"] == full["info"]);
+}
+
+// a tree that validates against the root but doesn't know the piece layer
+// must not be written as a piece layer of zero hashes
+TORRENT_TEST(write_torrent_file_unknown_piece_layer)
+{
+	std::vector<char> data;
+	add_torrent_params atp = load_test_torrent("v2_multiple_files.torrent", data);
+	file_storage const& fs = atp.ti->layout();
+	file_index_t const f = 0_file;
+	TEST_CHECK(fs.file_num_pieces(f) > 1);
+	TEST_EQUAL(int(atp.merkle_trees[f].size()), fs.file_num_pieces(f));
+
+	// keep only the root's two children
+	int const piece_leafs = merkle_num_leafs(fs.file_num_pieces(f));
+	std::vector<sha256_hash> pieces = atp.merkle_trees[f];
+	pieces.resize(std::size_t(piece_leafs), merkle_pad(fs.blocks_per_piece(), 1));
+	span<sha256_hash const> const layer = pieces;
+	atp.merkle_trees[f] = {
+		merkle_root(layer.first(piece_leafs / 2)), merkle_root(layer.last(piece_leafs / 2))};
+	bitfield mask(merkle_num_nodes(merkle_num_leafs(fs.file_num_blocks(f))));
+	mask.set_bit(1);
+	mask.set_bit(2);
+	atp.merkle_tree_mask[f] = std::move(mask);
+	atp.verified_leaf_hashes[f].clear();
+
+	TEST_THROW(write_torrent_file(atp, {}));
+
+	entry const e = write_torrent_file(atp, write_flags::allow_missing_piece_layer);
+	auto const& layers = e["piece layers"].dict();
+	TEST_CHECK(layers.find(fs.root(f).to_string()) == layers.end());
+	TEST_EQUAL(layers.size(), 2);
 }
