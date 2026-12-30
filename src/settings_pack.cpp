@@ -128,7 +128,8 @@ namespace {
 		SET(dht_bootstrap_nodes, "dht.libtorrent.org:25401", &session_impl::update_dht_bootstrap_nodes),
 		SET(natpmp_gateway, "", nullptr),
 		SET(webtorrent_stun_server, "stun.l.google.com:19302", nullptr),
-		SET(ns_no_proxy, "", nullptr)
+		SET(ns_no_proxy, "", nullptr),
+		SET(ns_tls_ca_bundle, "", nullptr)
 	}});
 
 	CONSTEXPR_SETTINGS
