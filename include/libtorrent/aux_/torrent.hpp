@@ -79,6 +79,8 @@ see LICENSE file.
 #include "libtorrent/aux_/tracker_list.hpp"
 #include "libtorrent/web_seed_entry.hpp"
 #include "libtorrent/aux_/ns_scheduler.hpp"
+#include "libtorrent/aux_/ns_webseed_group_state.hpp"
+#include "libtorrent/aux_/ns_webseed_health.hpp"
 #include "libtorrent/ns_diagnostics.hpp"
 #include "libtorrent/torrent_flags.hpp"
 
@@ -268,6 +270,18 @@ namespace libtorrent::aux {
 		// budget on origin groups first, because mirrors are optional and may
 		// be much slower than the origin.
 		bool ns_is_origin = false;
+		// Nodestone (NCP): normalized host name, shared by all lanes of the
+		// group. Filled in when the URL is first parsed.
+		std::string ns_host;
+		// Nodestone (NCP): the endpoint most recently handed to a connection
+		// attempt for this lane. Used to attribute connect failures.
+		tcp::endpoint ns_last_endpoint;
+		// Nodestone (NCP): milliseconds timestamp when the current connection
+		// finished establishing, or -1 if not connected.
+		std::int64_t ns_connected_since_ms = -1;
+		// Nodestone (NCP): when this lane entry was created, so a just-created
+		// clone is not retired before it has had a chance to connect/measure.
+		std::int64_t ns_created_ms = 0;
 
 		// if this bitfield is non-empty, it represents the files this web server
 		// has.
@@ -302,6 +316,10 @@ namespace libtorrent::aux {
 			ns_lane_group = std::move(rhs.ns_lane_group);
 			ns_lane = std::move(rhs.ns_lane);
 			ns_is_origin = std::move(rhs.ns_is_origin);
+			ns_host = std::move(rhs.ns_host);
+			ns_last_endpoint = std::move(rhs.ns_last_endpoint);
+			ns_connected_since_ms = std::move(rhs.ns_connected_since_ms);
+			ns_created_ms = std::move(rhs.ns_created_ms);
 			have_files = std::move(rhs.have_files);
 			return *this;
 		}
@@ -652,6 +670,17 @@ namespace libtorrent::aux {
 		void ns_scheduler_tick();
 		void ns_ensure_web_seed_lanes();
 		bool ns_scheduler_apply(peer_connection& c);
+		// Nodestone (NCP) web-seed health. Connect failures are recorded per
+		// endpoint and shared by every lane resolving to the same host. The
+		// record is cleared by the first valid payload from that endpoint
+		// (and host-level DNS record).
+		std::int64_t ns_web_seed_connect_failed(web_seed_t& web
+			, tcp::endpoint const& endpoint);
+		void ns_web_seed_dns_failed(web_seed_t& web);
+		void ns_web_seed_payload_received(web_seed_t& web);
+		bool ns_web_seed_has_healthy_endpoint(web_seed_t const& web) const;
+		void ns_stop_web_seed_group(std::string const& group);
+		bool ns_lane_is_protected(web_seed_t const& web, std::int64_t now_ms) const;
 		void ns_sync_web_seed_group(web_seed_t* web);
 		void ns_sources_changed();
 		void ns_trackers_changed();
@@ -1639,6 +1668,9 @@ namespace libtorrent::aux {
 		// Nodestone: scheduler state. m_ns_lane_targets is refreshed once per
 		// second and consumed by ns_ensure_web_seed_lanes().
 		ns_sched::scheduler m_ns_scheduler;
+		// Per-torrent applied lane target state: startup ramp, hysteresis,
+		// shrink limits and saturation freeze.
+		ns_sched::lane_controller m_ns_lane_controller;
 		std::map<std::string, std::uint32_t> m_ns_lane_targets;
 		// Nodestone: during the first few seconds of a download the rate
 		// estimate is still warming up; allocate the whole lane budget up
@@ -1650,6 +1682,11 @@ namespace libtorrent::aux {
 		// bring them back if the peer stalls or disappears.
 		bool m_ns_peer_priority = false;
 		int m_ns_peer_slow_ticks = 0;
+		// Nodestone: shared endpoint health and per-group cool/probe state.
+		ns_webseed_health m_ns_webseed_health;
+		std::map<std::string, ns_group_state> m_ns_group_states;
+		// Round-robin cursor over source groups for maybe_connect_web_seeds().
+		std::size_t m_ns_connect_group_cursor = 0;
 
 #ifndef TORRENT_DISABLE_EXTENSIONS
 		std::list<std::shared_ptr<torrent_plugin>> m_extensions;

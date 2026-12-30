@@ -68,6 +68,7 @@ namespace libtorrent::aux {
 		// normally prefers contiguous blocks, so a fast source cannot queue
 		// more than its fair share ahead of slower ones.
 		bool const ns_limited = t.ns_scheduler_apply(c);
+		if (c.ns_sched_blocked()) return false;
 
 		// in time critical mode, only have 1 outstanding request at a time
 		// via normal requests
@@ -210,7 +211,7 @@ namespace libtorrent::aux {
 		bool const dont_pick_busy_blocks
 			= ((ses.settings().get_bool(settings_pack::strict_end_game_mode)
 				&& p.get_download_queue_size() < p.num_want_left())
-				|| dq.size() + rq.size() > 0);
+				|| dq.size() + rq.size() > 0 || ns_limited);
 
 		// this is filled with an interesting piece
 		// that some other peer is currently downloading

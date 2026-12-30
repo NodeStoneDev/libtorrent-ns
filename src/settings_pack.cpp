@@ -226,6 +226,7 @@ namespace {
 		SET(ns_enable_web_seeds, true, &session_impl::update_ns_sources),
 		SET(ns_enable_trackers, true, &session_impl::update_ns_trackers),
 		SET(ns_block_upload, false, nullptr),
+		SET(ns_web_seed_connection_budget, true, nullptr),
 	}});
 
 	CONSTEXPR_SETTINGS
@@ -400,7 +401,11 @@ namespace {
 		SET(ns_web_seed_stall_timeout, 15, nullptr),
 		SET(ns_web_seed_stall_rate, 1, nullptr),
 		SET(ns_web_seed_dwell, 8, nullptr),
-		SET(ns_web_seed_stall_limit, 24, nullptr)
+		SET(ns_web_seed_stall_limit, 24, nullptr),
+		SET(ns_web_seed_connect_timeout, 8, nullptr),
+		SET(ns_web_seed_response_timeout, 8, nullptr),
+		SET(ns_web_seed_connections_per_host, 8, nullptr),
+		SET(ns_web_seed_connections_total, 16, nullptr)
 	}});
 	// clang-format on
 

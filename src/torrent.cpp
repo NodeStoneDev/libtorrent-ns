@@ -124,6 +124,25 @@ using namespace std::placeholders;
 namespace libtorrent::aux {
 namespace {
 
+std::string ns_web_seed_endpoint_key(tcp::endpoint const& ep)
+{
+	std::string addr = ep.address().to_string();
+	return addr + ":" + std::to_string(ep.port());
+}
+
+std::string ns_normalize_web_seed_host(std::string const& url)
+{
+	std::string protocol;
+	std::string auth;
+	std::string host;
+	int port = 0;
+	std::string path;
+	error_code ec;
+	std::tie(protocol, auth, host, port, path) = parse_url_components(url, ec);
+	if (ec) return {};
+	return ns_webseed_health::normalize_host(host);
+}
+
 // the scrape counters are 24-bit fields, where all bits set means unknown.
 // the public API uses -1 for unknown
 constexpr std::uint32_t unknown_scrape = 0xffffff;
@@ -7338,9 +7357,23 @@ bool trigger_announce(aux::session_interface& ses,
 			return;
 		}
 
+		web->ns_host = ns_webseed_health::normalize_host(hostname);
+
 		if (!web->endpoints.empty())
 		{
-			connect_web_seed(web, web->endpoints.front());
+			std::int64_t const now_ms =
+				total_milliseconds(aux::time_now().time_since_epoch());
+			std::vector<tcp::endpoint const*> healthy;
+			for (auto const& ep : web->endpoints)
+			{
+				if (m_ns_webseed_health.endpoint_cooldown_ms(web->ns_host
+					, ns_web_seed_endpoint_key(ep), now_ms) == 0)
+					healthy.push_back(&ep);
+			}
+			if (healthy.empty()) return;
+			std::size_t const index = ns_webseed_endpoint_index(
+				web->ns_lane, healthy.size());
+			connect_web_seed(web, *healthy[index]);
 			return;
 		}
 
@@ -7430,10 +7463,39 @@ bool trigger_announce(aux::session_interface& ses,
 					, web->url, e);
 			}
 
+			if (!web->ns_lane_group.empty())
+			{
+				// Nodestone: transient DNS failures cool the shared host for
+				// 60 s and retry instead of permanently disabling the lane.
+				ns_web_seed_dns_failed(*web);
+				return;
+			}
 			// the name lookup failed for the http host. Don't try
 			// this host again
 			web->disabled = true;
 			return;
+		}
+
+		if (!web->ns_lane_group.empty())
+		{
+			auto const target = m_ns_lane_targets.find(web->ns_lane_group);
+			if (target != m_ns_lane_targets.end() && target->second == 0)
+				return;
+			auto const state = m_ns_group_states.find(web->ns_lane_group);
+			if (state != m_ns_group_states.end() && state->second.cooling())
+				return;
+			if (state != m_ns_group_states.end() && state->second.probing())
+			{
+				int active = 0;
+				for (auto const& other : m_web_seeds)
+				{
+					if (other.ns_lane_group != web->ns_lane_group) continue;
+					if (other.peer_info.connection != nullptr || other.resolving)
+						++active;
+				}
+				if (active > 0) return;
+			}
+			if (m_ns_peer_priority) return;
 		}
 
 		if (num_peers() >= int(m_max_connections)
@@ -7530,9 +7592,18 @@ bool trigger_announce(aux::session_interface& ses,
 			}
 #endif
 
-			// unavailable, retry in `settings_pack::web_seed_name_lookup_retry` seconds
-			web->retry = aux::time_now32()
-				+ seconds32(settings().get_int(settings_pack::web_seed_name_lookup_retry));
+			if (!web->ns_lane_group.empty())
+			{
+				// Nodestone: a DNS failure cools the whole host down for 60 s
+				// and is shared by every lane of the group.
+				ns_web_seed_dns_failed(*web);
+			}
+			else
+			{
+				// unavailable, retry in `settings_pack::web_seed_name_lookup_retry` seconds
+				web->retry = aux::time_now32()
+					+ seconds32(settings().get_int(settings_pack::web_seed_name_lookup_retry));
+			}
 			return;
 		}
 
@@ -7572,11 +7643,46 @@ bool trigger_announce(aux::session_interface& ses,
 			return;
 		}
 
+		if (!web->ns_lane_group.empty())
+		{
+			// Nodestone: DNS results belong to the host. Share the resolved
+			// endpoint list with every sibling lane that has not resolved
+			// yet; they must not each start their own lookup.
+			web->retry = aux::time_now32();
+			for (auto& other : m_web_seeds)
+			{
+				if (&other == &*web || other.ns_lane_group != web->ns_lane_group)
+					continue;
+				if (!other.resolving && other.endpoints.empty())
+				{
+					other.endpoints = web->endpoints;
+					other.retry = aux::time_now32();
+				}
+			}
+			// Do not connect straight from the DNS callback: let
+			// maybe_connect_web_seeds() enforce cooling/probing targets, the
+			// connection budget and peer-priority suppression uniformly.
+			maybe_connect_web_seeds();
+			return;
+		}
+
 		if (num_peers() >= int(m_max_connections)
 			|| m_ses.num_connections() >= settings().get_int(settings_pack::connections_limit))
 			return;
 
-		connect_web_seed(web, web->endpoints.front());
+		std::int64_t const now_ms =
+			total_milliseconds(aux::time_now().time_since_epoch());
+		std::vector<tcp::endpoint const*> healthy;
+		for (auto const& ep : web->endpoints)
+		{
+			if (m_ns_webseed_health.endpoint_cooldown_ms(web->ns_host
+				, ns_web_seed_endpoint_key(ep), now_ms) == 0)
+				healthy.push_back(&ep);
+		}
+		if (healthy.empty()) return;
+		std::size_t const index = ns_webseed_endpoint_index(
+			web->ns_lane, healthy.size());
+		connect_web_seed(web, *healthy[index]);
 	}
 	catch (...) { handle_exception(); }
 
@@ -7744,6 +7850,9 @@ bool trigger_announce(aux::session_interface& ses,
 				m_ses.alerts().emplace_alert<url_seed_alert>(get_handle(), web->url, ec);
 			return;
 		}
+
+		web->ns_last_endpoint = a;
+		web->ns_connected_since_ms = -1;
 
 		peer_connection_args pack{
 			&m_ses
@@ -12087,6 +12196,131 @@ namespace {
 		{ return (val <= 0) ? def_val : val; }
 	}
 
+	// Nodestone (NCP): record a connection-level failure (connect timeout,
+	// TLS/proxy failure or response-header timeout) against the endpoint. The
+	// cooldown is shared by every lane of the host through the health table.
+	std::int64_t torrent::ns_web_seed_connect_failed(web_seed_t& web
+		, tcp::endpoint const& endpoint)
+	{
+		TORRENT_ASSERT(is_single_thread());
+		std::int64_t const now_ms =
+			total_milliseconds(aux::time_now().time_since_epoch());
+		std::string host = web.ns_host;
+		if (host.empty()) host = ns_normalize_web_seed_host(web.url);
+		web.ns_host = host;
+		std::int64_t const backoff = m_ns_webseed_health.on_endpoint_failure(
+			host, ns_web_seed_endpoint_key(endpoint), now_ms);
+		if (!web.ns_lane_group.empty() && web.peer_info.connection != nullptr)
+		{
+			// Keep the scheduler's per-lane failure semantics wired in: the
+			// failed lane gets a cooldown and its stale rate estimates reset.
+			m_ns_scheduler.on_failure(
+				reinterpret_cast<std::uintptr_t>(web.peer_info.connection)
+				, now_ms, backoff);
+		}
+		return backoff;
+	}
+
+	void torrent::ns_web_seed_dns_failed(web_seed_t& web)
+	{
+		TORRENT_ASSERT(is_single_thread());
+		std::int64_t const now_ms =
+			total_milliseconds(aux::time_now().time_since_epoch());
+		std::string host = web.ns_host;
+		if (host.empty()) host = ns_normalize_web_seed_host(web.url);
+		web.ns_host = host;
+		m_ns_webseed_health.on_dns_failure(host, now_ms);
+		web.retry = aux::time_now32()
+			+ seconds32(int(ns_webseed_health::dns_cooldown_ms / 1000));
+	}
+
+	void torrent::ns_web_seed_payload_received(web_seed_t& web)
+	{
+		TORRENT_ASSERT(is_single_thread());
+		if (web.ns_lane_group.empty()) return;
+		std::string host = web.ns_host;
+		if (host.empty()) host = ns_normalize_web_seed_host(web.url);
+		web.ns_host = host;
+		m_ns_webseed_health.on_success(host
+			, ns_web_seed_endpoint_key(web.ns_last_endpoint));
+		// Valid bytes clear this endpoint's health record, but they do not
+		// leave probe mode by themselves: the probe is promoted only when the
+		// tick measurement sees a real rate >= the threshold.
+	}
+
+	// Forcibly park a group in cooling: stop the primary connection (but keep
+	// its web_seed_t for a later probe) and retire/remove every extra lane,
+	// bypassing the creation/measurement protection used by normal shrink.
+	void torrent::ns_stop_web_seed_group(std::string const& group)
+	{
+		TORRENT_ASSERT(is_single_thread());
+		std::vector<web_peer_connection*> retire;
+		std::vector<std::list<web_seed_t>::iterator> remove;
+		for (auto it = m_web_seeds.begin(); it != m_web_seeds.end(); ++it)
+		{
+			if (it->ns_lane_group != group) continue;
+			if (it->ns_lane == 0)
+			{
+				if (it->peer_info.connection != nullptr)
+				{
+					auto* const p = static_cast<web_peer_connection*>(
+						it->peer_info.connection);
+					if (!p->is_disconnecting())
+						p->ns_stop_for_cooldown();
+				}
+			}
+			else if (it->peer_info.connection != nullptr)
+			{
+				retire.push_back(static_cast<web_peer_connection*>(
+					it->peer_info.connection));
+			}
+			else
+			{
+				remove.push_back(it);
+			}
+		}
+		for (auto it : remove)
+			remove_web_seed_iter(it);
+		for (auto* p : retire)
+			p->ns_retire_lane();
+	}
+
+	bool torrent::ns_web_seed_has_healthy_endpoint(web_seed_t const& web) const
+	{
+		std::int64_t const now_ms =
+			total_milliseconds(aux::time_now().time_since_epoch());
+		std::string host = web.ns_host;
+		if (host.empty()) host = ns_normalize_web_seed_host(web.url);
+		if (m_ns_webseed_health.host_cooldown_ms(host, now_ms) > 0) return false;
+		for (auto const& ep : web.endpoints)
+		{
+			if (m_ns_webseed_health.endpoint_cooldown_ms(host
+				, ns_web_seed_endpoint_key(ep), now_ms) == 0)
+				return true;
+		}
+		return false;
+	}
+
+	// Extra lanes that were just created, are still connecting, or have not
+	// produced a measured sample yet must not be selected as shrink victims.
+	// The primary lane is never retired by target shrink (health target 0 is
+	// handled separately by ns_ensure_web_seed_lanes()).
+	bool torrent::ns_lane_is_protected(web_seed_t const& web
+		, std::int64_t const now_ms) const
+	{
+		if (web.ns_lane == 0) return true;
+		if (web.ns_created_ms > 0 && now_ms - web.ns_created_ms < 3000)
+			return true;
+		peer_connection_interface* const p = web.peer_info.connection;
+		if (p == nullptr) return web.resolving;
+		peer_connection* const pc = static_cast<peer_connection*>(p);
+		if (pc->is_connecting() || pc->is_disconnecting()) return true;
+		if (web.ns_connected_since_ms < 0
+			|| now_ms - web.ns_connected_since_ms < 2000)
+			return true;
+		return !m_ns_scheduler.has_rate(reinterpret_cast<std::uintptr_t>(p));
+	}
+
 	// Nodestone (NCP): a pure-HTTP torrent has many URL seeds, so a seed that
 	// stops delivering payload should cost one stall window, not the request
 	// timeout. Each second we compare every connected web seed's payload total
@@ -12115,6 +12349,20 @@ namespace {
 
 		std::int64_t const min_rate = settings().get_int(settings_pack::ns_web_seed_stall_rate);
 		int const dwell = settings().get_int(settings_pack::ns_web_seed_dwell);
+		std::int64_t const now_ms =
+			total_milliseconds(aux::time_now().time_since_epoch());
+		// A lane that is still connecting, or that has been connected for less
+		// than one sampling period, has not had a fair chance to deliver yet.
+		// Keep it out of the zero-rate denominator and out of group drops.
+		auto eligible = [now_ms](web_seed_t const& web)
+		{
+			peer_connection_interface* const p = web.peer_info.connection;
+			if (p == nullptr) return false;
+			auto* const pc = static_cast<peer_connection*>(p);
+			if (pc->is_connecting() || pc->is_disconnecting()) return false;
+			if (web.ns_connected_since_ms < 0) return false;
+			return now_ms - web.ns_connected_since_ms >= 1000;
+		};
 
 		std::vector<peer_connection_interface*> dropped;
 		for (auto& web : m_web_seeds)
@@ -12126,6 +12374,12 @@ namespace {
 
 			peer_connection_interface* const p = web.peer_info.connection;
 			if (p == nullptr)
+			{
+				web.ns_last_payload = -1;
+				web.ns_stall_samples = 0;
+				continue;
+			}
+			if (!eligible(web))
 			{
 				web.ns_last_payload = -1;
 				web.ns_stall_samples = 0;
@@ -12180,22 +12434,25 @@ namespace {
 				break;
 
 			bool any_connected = false;
-			std::int64_t total = 0;
-			std::int64_t last = 0;
-			bool have_last = false;
 			int samples = 0;
 			std::vector<peer_connection_interface*> conns;
+			std::vector<web_seed_t*> eligible_webs;
+			std::vector<std::int64_t> totals;
+			std::vector<std::int64_t> baselines;
 			for (auto* web : webs)
 			{
-				if (web->peer_info.connection == nullptr) continue;
-				any_connected = true;
-				total += web->peer_info.connection->statistics().total_payload_download();
-				conns.push_back(web->peer_info.connection);
-				if (web->ns_last_payload >= 0)
+				if (!eligible(*web))
 				{
-					last += web->ns_last_payload;
-					have_last = true;
+					web->ns_last_payload = -1;
+					web->ns_stall_samples = 0;
+					continue;
 				}
+				any_connected = true;
+				eligible_webs.push_back(web);
+				totals.push_back(static_cast<std::int64_t>(
+					web->peer_info.connection->statistics().total_payload_download()));
+				baselines.push_back(web->ns_last_payload);
+				conns.push_back(web->peer_info.connection);
 				samples = (std::max)(samples, web->ns_stall_samples);
 			}
 			if (!any_connected)
@@ -12207,23 +12464,24 @@ namespace {
 				}
 				continue;
 			}
-			if (!have_last || total < last)
+
+			// Keep one baseline per lane (its own cumulative payload total,
+			// never the group total). A new lane or counter reset invalidates
+			// this tick's sample instead of producing a false stall.
+			std::int64_t delta = 0;
+			bool const ready = ns_update_group_stall_baselines(
+				totals, baselines, delta);
+			for (std::size_t i = 0; i < eligible_webs.size(); ++i)
+				eligible_webs[i]->ns_last_payload = baselines[i];
+			if (!ready)
 			{
-				for (auto* web : webs)
-				{
-					web->ns_last_payload = total;
-					web->ns_stall_samples = 0;
-				}
+				for (auto* web : eligible_webs) web->ns_stall_samples = 0;
 				continue;
 			}
 
-			std::int64_t const delta = total - last;
-			for (auto* web : webs)
-				web->ns_last_payload = total;
 			if (delta >= min_rate)
 			{
-				for (auto* web : webs)
-					web->ns_stall_samples = 0;
+				for (auto* web : eligible_webs) web->ns_stall_samples = 0;
 				m_ns_web_seed_stall_retries = 0;
 				continue;
 			}
@@ -12232,12 +12490,16 @@ namespace {
 			if (samples < effective_stall_timeout)
 			{
 				for (auto* web : webs)
+				{
+					if (!eligible(*web)) continue;
 					web->ns_stall_samples = samples;
+				}
 				continue;
 			}
 
 			for (auto* web : webs)
 			{
+				if (!eligible(*web)) continue;
 				web->ns_stall_samples = 0;
 				web->ns_last_payload = -1;
 				web->retry = tail ? aux::time_now32()
@@ -12250,7 +12512,11 @@ namespace {
 		// Disconnecting walks the connection list, so it happens once the web
 		// seed list is no longer being iterated.
 		for (auto* p : dropped)
-			p->disconnect(errors::timed_out, operation_t::bittorrent);
+		{
+			auto* const wc = static_cast<web_peer_connection*>(p);
+			wc->ns_suppress_endpoint_failure();
+			wc->disconnect(errors::timed_out, operation_t::bittorrent);
+		}
 
 		// Healthy groups can still contain individual HTTP lanes stuck on a
 		// bad CDN edge or TCP connection. Those lanes hold queued blocks and
@@ -12262,7 +12528,7 @@ namespace {
 		std::map<std::string, std::vector<web_seed_t*>> active_groups;
 		for (auto& web : m_web_seeds)
 		{
-			if (!web.ns_lane_group.empty() && web.peer_info.connection != nullptr)
+			if (!web.ns_lane_group.empty() && eligible(web))
 				active_groups[web.ns_lane_group].push_back(&web);
 		}
 
@@ -12370,7 +12636,10 @@ namespace {
 				m_ns_peer_priority = true;
 				m_ns_peer_slow_ticks = 0;
 				for (auto* p : active_web_conns)
+				{
+					p->ns_suppress_endpoint_failure();
 					p->disconnect(errors::timed_out, operation_t::bittorrent);
+				}
 			}
 		}
 		else
@@ -12553,6 +12822,166 @@ namespace {
 				}
 			}
 		}
+
+		std::map<std::string, std::uint32_t> raw_targets = m_ns_lane_targets;
+
+		// Nodestone (NCP): evaluate shared endpoint health and the per-group
+		// cool/probe state machine. Cooling => target 0 and disconnect the
+		// whole group; probing => target 1; probing succeeds only on a tick
+		// measurement >= the threshold, not on first payload alone. The
+		// remaining raw targets go through the per-torrent lane controller.
+		std::map<std::string, std::vector<web_seed_t*>> health_groups;
+		for (auto& web : m_web_seeds)
+		{
+			if (web.ns_lane_group.empty()) continue;
+			if (web.ns_host.empty())
+				web.ns_host = ns_normalize_web_seed_host(web.url);
+			health_groups[web.ns_lane_group].push_back(&web);
+		}
+		std::map<std::string, std::int64_t> health_cooling_until;
+		for (auto& [group, webs] : health_groups)
+		{
+			if (webs.empty()) continue;
+			std::string const& host = webs.front()->ns_host;
+			std::int64_t const host_cooldown =
+				m_ns_webseed_health.host_cooldown_ms(host, now_ms);
+			bool have_endpoints = false;
+			bool any_healthy_endpoint = false;
+			std::int64_t min_endpoint_cooldown = std::numeric_limits<std::int64_t>::max();
+			for (auto* web : webs)
+			{
+				for (auto const& ep : web->endpoints)
+				{
+					have_endpoints = true;
+					std::int64_t const remaining =
+						m_ns_webseed_health.endpoint_cooldown_ms(host
+							, ns_web_seed_endpoint_key(ep), now_ms);
+					if (remaining > 0)
+						min_endpoint_cooldown = (std::min)(min_endpoint_cooldown, remaining);
+					else
+						any_healthy_endpoint = true;
+				}
+			}
+			bool const group_cooling = host_cooldown > 0
+				|| (have_endpoints && !any_healthy_endpoint);
+			if (group_cooling)
+			{
+				std::int64_t const remaining = host_cooldown > 0
+					? host_cooldown : min_endpoint_cooldown;
+				health_cooling_until[group] = now_ms + remaining;
+			}
+		}
+
+		// A connected lane that has been up for the grace period counts in
+		// the denominator even with zero bytes and no rate sample (M3). If
+		// no lane has a rate sample >= 1 KiB/s for two samples, the group
+		// enters a 30 s cooldown and later a single probe lane. A probe is
+		// promoted by the same measured-rate rule; slow/zero probe returns to
+		// cooldown. Connecting or <2 s old lanes are excluded.
+		constexpr double ns_slow_group_bps = 1024.0;
+		std::map<std::string, std::uint32_t> health_override;
+		for (auto& [group, webs] : health_groups)
+		{
+			ns_group_state& st = m_ns_group_states[group];
+			auto const hc = health_cooling_until.find(group);
+			if (hc != health_cooling_until.end())
+				st.force_cooling(now_ms, hc->second);
+			if (st.cooling() && now_ms < st.cool_until_ms())
+			{
+				health_override[group] = 0;
+				continue;
+			}
+
+			int measured = 0;
+			bool any_fast = false;
+			web_seed_t const* fast_web = nullptr;
+			for (auto const* web : webs)
+			{
+				peer_connection_interface* const p = web->peer_info.connection;
+				if (p == nullptr) continue;
+				peer_connection* const pc = static_cast<peer_connection*>(p);
+				if (pc->is_connecting() || pc->is_disconnecting()) continue;
+				if (web->ns_connected_since_ms < 0
+					|| now_ms - web->ns_connected_since_ms < 2000)
+					continue;
+				++measured;
+				std::uint64_t const id = reinterpret_cast<std::uintptr_t>(p);
+				if (m_ns_scheduler.has_rate(id)
+					&& m_ns_scheduler.rate_short(id) >= ns_slow_group_bps)
+				{
+					any_fast = true;
+					if (fast_web == nullptr) fast_web = web;
+				}
+			}
+
+			ns_group_state::tick_result const res =
+				st.on_tick(now_ms, measured, any_fast);
+			if (res.recovered)
+			{
+				m_ns_lane_controller.reset_group(group, 1);
+				if (fast_web != nullptr)
+				{
+					std::string host = fast_web->ns_host;
+					if (host.empty())
+						host = ns_normalize_web_seed_host(fast_web->url);
+					m_ns_webseed_health.on_success(host
+						, ns_web_seed_endpoint_key(fast_web->ns_last_endpoint));
+				}
+			}
+			if (st.cooling()) health_override[group] = 0;
+			else if (st.probing()) health_override[group] = 1;
+		}
+
+		std::map<std::string, ns_sched::lane_group_stats> lane_stats;
+		for (auto& [group, webs] : health_groups)
+		{
+			ns_sched::lane_group_stats s;
+			s.rate = m_ns_scheduler.group_rate_short(group);
+			for (auto const* web : webs)
+			{
+				if (web->ns_lane > 0 && !ns_lane_is_protected(*web, now_ms))
+					++s.removable_extra_lanes;
+			}
+			lane_stats[group] = s;
+		}
+
+		std::map<std::string, std::uint32_t> effective_raw = raw_targets;
+		for (auto& [group, webs] : health_groups)
+		{
+			(void)webs;
+			if (effective_raw.find(group) == effective_raw.end())
+				effective_raw[group] = 1;
+		}
+		for (auto const& kv : health_override)
+		{
+			effective_raw[kv.first] = kv.second;
+			m_ns_lane_controller.reset_group(kv.first, kv.second);
+		}
+		std::uint32_t const max_lanes = (std::min)(
+			m_ns_scheduler.cfg().max_lanes_per_group,
+			static_cast<std::uint32_t>((std::max)(0, max_total)));
+		m_ns_lane_targets = m_ns_lane_controller.update(now_ms
+			, effective_raw, lane_stats
+			, static_cast<std::uint32_t>((std::max)(0, max_total))
+			, max_lanes);
+		for (auto const& kv : health_override)
+			m_ns_lane_targets[kv.first] = kv.second;
+
+		for (auto it = m_ns_group_states.begin(); it != m_ns_group_states.end();)
+		{
+			if (health_groups.find(it->first) == health_groups.end())
+				it = m_ns_group_states.erase(it);
+			else
+				++it;
+		}
+		// m_ns_lane_targets is already 0 for cooling groups here, so any
+		// disconnect callback triggered below sees target 0 and cannot
+		// reconnect the group.
+		for (auto const& kv : m_ns_group_states)
+		{
+			if (kv.second.cooling())
+				ns_stop_web_seed_group(kv.first);
+		}
 		ns_ensure_web_seed_lanes();
 
 		// Web seeds and ordinary peers compete for the same pieces. When a
@@ -12568,13 +12997,24 @@ namespace {
 		for (auto& web : m_web_seeds)
 		{
 			if (web.ns_lane_group.empty()) continue;
+			auto const target = m_ns_lane_targets.find(web.ns_lane_group);
+			bool const blocked = target != m_ns_lane_targets.end()
+				&& target->second == 0;
 			peer_connection_interface* const p = web.peer_info.connection;
 			if (p == nullptr) continue;
+			auto* const pc = static_cast<peer_connection*>(p);
+			if (blocked)
+			{
+				pc->set_ns_sched_blocked(true);
+				pc->set_ns_sched_queue_size(0);
+				continue;
+			}
 			std::int64_t const cap = (std::min)(m_ns_scheduler.inflight_cap_bytes(
 				reinterpret_cast<std::uintptr_t>(p), now_ms), lane_budget);
 			int const blocks = int((std::max)(
 				std::int64_t(1), (cap + default_block_size - 1) / default_block_size));
-			static_cast<peer_connection*>(p)->set_ns_sched_queue_size(blocks);
+			pc->set_ns_sched_blocked(false);
+			pc->set_ns_sched_queue_size(blocks);
 		}
 	}
 
@@ -12583,6 +13023,8 @@ namespace {
 		TORRENT_ASSERT(is_single_thread());
 		if (!settings().get_bool(settings_pack::ns_enable_web_seeds)) return;
 		if (!m_torrent_file || !m_torrent_file->has_ns_metadata()) return;
+		std::int64_t const now_ms =
+			total_milliseconds(aux::time_now().time_since_epoch());
 
 		std::map<std::string, std::vector<std::list<web_seed_t>::iterator>> groups;
 		for (auto i = m_web_seeds.begin(); i != m_web_seeds.end(); ++i)
@@ -12613,8 +13055,7 @@ namespace {
 			auto const found = m_ns_lane_targets.find(group);
 			std::uint32_t desired = found != m_ns_lane_targets.end()
 				? found->second : 1;
-			desired = (std::max)(std::uint32_t(1),
-				(std::min)(desired, m_ns_scheduler.cfg().max_lanes_per_group));
+			desired = (std::min)(desired, m_ns_scheduler.cfg().max_lanes_per_group);
 
 			int const current = 1 + int(extra.size());
 			if (current < int(desired))
@@ -12623,8 +13064,9 @@ namespace {
 				{
 					web_seed_t clone = *primary;
 					clone.peer_info = ipv4_peer(tcp::endpoint(), true, {});
-					clone.retry = aux::time_now32();
-					clone.endpoints.clear();
+					// Nodestone: clones share the primary's DNS results and
+					// retry time. Clearing endpoints here made every new lane
+					// redo the DNS lookup (and race each other on a bad host).
 					clone.resolving = false;
 					clone.removed = false;
 					clone.disabled = false;
@@ -12636,6 +13078,9 @@ namespace {
 					clone.ns_stall_samples = 0;
 					clone.ns_lane_last_payload = -1;
 					clone.ns_lane_slow_samples = 0;
+					clone.ns_connected_since_ms = -1;
+					clone.ns_created_ms = now_ms;
+					clone.ns_last_endpoint = tcp::endpoint();
 					clone.ns_lane = next_lane++;
 					m_web_seeds.push_back(std::move(clone));
 				}
@@ -12643,22 +13088,21 @@ namespace {
 			else if (current > int(desired))
 			{
 				int excess = current - int(desired);
+				bool const force_cooling = desired == 0;
 				std::vector<std::list<web_seed_t>::iterator> orphans;
-					std::vector<std::pair<double, std::list<web_seed_t>::iterator>> active;
+				std::vector<std::pair<double, std::list<web_seed_t>::iterator>> active;
 				for (auto it : extra)
 				{
+					if (!force_cooling && ns_lane_is_protected(*it, now_ms)) continue;
 					if (it->peer_info.connection != nullptr)
 					{
-						if (!it->resolving)
-						active.emplace_back(
-							it->peer_info.connection->statistics().download_payload_rate()
-							, it);
+						if (force_cooling || !it->resolving)
+							active.emplace_back(
+								it->peer_info.connection->statistics().download_payload_rate()
+								, it);
 					}
-					else if (!it->resolving && excess > 0)
-					{
+					else if (force_cooling || !it->resolving)
 						orphans.push_back(it);
-						--excess;
-					}
 				}
 				// Drop idle lanes through remove_web_seed_iter(): it clears
 				// this web seed's embedded torrent_peer from the piece picker
@@ -12666,15 +13110,17 @@ namespace {
 				// leaves block_info::peer pointing at freed memory, and the
 				// next completed piece hash dereferences it in
 				// torrent::piece_passed().
-				for (auto it : orphans)
-					remove_web_seed_iter(it);
+				int const orphan_remove = (std::min)(excess, int(orphans.size()));
+				for (int i = 0; i < orphan_remove; ++i)
+					remove_web_seed_iter(orphans[std::size_t(i)]);
+				excess -= orphan_remove;
 
-				// Slots are global but connections belong to a source group.
-				// When a group no longer needs all its lanes, hand them back
-				// to the groups that can use them. Ignore tiny target
-				// fluctuations to avoid reconnecting for a single lane.
-				int const hysteresis = (std::max)(2, int(desired) / 4);
-				if (excess > 0 && current - int(desired) >= hysteresis)
+				// Only unprotected extras (measured connected lanes or idle
+				// entries past the creation grace period) are shrink victims.
+				// The controller already bounds shrink volume by removable
+				// extras; remove the lowest-rate active lanes first and always
+				// keep the primary lane.
+				if (excess > 0)
 				{
 					std::sort(active.begin(), active.end(),
 						[](auto const& a, auto const& b)
@@ -12711,6 +13157,14 @@ namespace {
 		{
 			if (static_cast<aux::torrent_peer*>(&web.peer_info) != pi) continue;
 			if (web.ns_lane_group.empty()) return false;
+			auto const target = m_ns_lane_targets.find(web.ns_lane_group);
+			if (target != m_ns_lane_targets.end() && target->second == 0)
+			{
+				c.set_ns_sched_blocked(true);
+				c.set_ns_sched_queue_size(0);
+				return true;
+			}
+			c.set_ns_sched_blocked(false);
 			std::int64_t const now_ms =
 				total_milliseconds(aux::time_now().time_since_epoch());
 			int web_connections = 0;
@@ -12799,27 +13253,199 @@ namespace {
 		// when set to unlimited, use 100 as the limit
 		int limit = zero_or(settings().get_int(settings_pack::max_web_seed_connections)
 			, 100);
+		bool const use_budget = settings().get_bool(
+			settings_pack::ns_web_seed_connection_budget)
+			&& m_torrent_file && m_torrent_file->has_ns_metadata();
+		int const per_host_limit = settings().get_int(
+			settings_pack::ns_web_seed_connections_per_host);
+		int const total_limit = settings().get_int(
+			settings_pack::ns_web_seed_connections_total);
 
-		auto const now = aux::time_now32();
+		for (auto& web : m_web_seeds)
+		{
+			if (web.ns_host.empty())
+				web.ns_host = ns_normalize_web_seed_host(web.url);
+		}
+
+		auto host_inflight_count = [](web_seed_t const& web)
+		{
+			return web.resolving
+				|| (web.peer_info.connection != nullptr
+					&& static_cast<peer_connection*>(web.peer_info.connection)->is_connecting());
+		};
 
 		int active_web_seeds = 0;
+		int ns_inflight = 0;
+		std::map<std::string, int> host_inflight;
+		std::set<std::string> resolving_hosts;
 		for (auto const& web : m_web_seeds)
+		{
 			if (web.peer_info.connection != nullptr || web.resolving)
 				++active_web_seeds;
-		int const available = (std::max)(0, limit - active_web_seeds);
-		int connected = 0;
-		for (auto i = m_web_seeds.begin();
-			i != m_web_seeds.end() && connected < available;)
+			if (web.resolving)
+				resolving_hosts.insert(web.ns_host);
+			if (web.ns_lane_group.empty()) continue;
+			if (!host_inflight_count(web)) continue;
+			++ns_inflight;
+			++host_inflight[web.ns_host];
+		}
+		if (active_web_seeds >= limit) return;
+
+		struct connect_group
 		{
-			auto const w = i++;
-			if (w->disabled || w->removed || w->retry > now || !w->interesting)
-				continue;
-			if (!w->have_files.empty() && w->have_files.none_set())
-				continue;
-			if (w->peer_info.connection || w->resolving)
-				continue;
-			++connected;
-			connect_to_url_seed(w);
+			std::string key;
+			bool ns = false;
+			std::vector<std::list<web_seed_t>::iterator> lanes;
+		};
+
+		int const max_rounds = 64;
+		for (int round = 0; round < max_rounds; ++round)
+		{
+			std::vector<connect_group> groups;
+			std::map<std::string, std::size_t> ns_group_index;
+			for (auto it = m_web_seeds.begin(); it != m_web_seeds.end(); ++it)
+			{
+				if (!it->ns_lane_group.empty())
+				{
+					auto const found = ns_group_index.find(it->ns_lane_group);
+					if (found == ns_group_index.end())
+					{
+						std::size_t const index = groups.size();
+						ns_group_index.emplace(it->ns_lane_group, index);
+						connect_group g;
+						g.key = it->ns_lane_group;
+						g.ns = true;
+						g.lanes.push_back(it);
+						groups.push_back(std::move(g));
+					}
+					else
+					{
+						groups[found->second].lanes.push_back(it);
+					}
+				}
+				else
+				{
+					// Ordinary web seeds are independent sources; each gets
+					// its own round-robin slot.
+					connect_group g;
+					g.ns = false;
+					g.lanes.push_back(it);
+					groups.push_back(std::move(g));
+				}
+			}
+			if (groups.empty()) break;
+			for (auto& g : groups)
+			{
+				if (!g.ns) continue;
+				std::sort(g.lanes.begin(), g.lanes.end(),
+					[](auto const& a, auto const& b)
+					{ return a->ns_lane < b->ns_lane; });
+			}
+
+			std::size_t const start = m_ns_connect_group_cursor % groups.size();
+			bool started_any = false;
+			for (std::size_t off = 0; off < groups.size(); ++off)
+			{
+				if (active_web_seeds >= limit) break;
+
+				std::size_t const index = (start + off) % groups.size();
+				connect_group& g = groups[index];
+
+				if (g.ns)
+				{
+					if (use_budget && total_limit > 0
+						&& ns_inflight >= total_limit)
+						continue;
+					auto const target = m_ns_lane_targets.find(g.key);
+					if (target != m_ns_lane_targets.end() && target->second == 0)
+						continue;
+					// During the single-lane probe window only one lane of
+					// the group may be resolving/connecting at a time.
+					auto const state_it = m_ns_group_states.find(g.key);
+					if (state_it != m_ns_group_states.end()
+						&& state_it->second.probing())
+					{
+						int active = 0;
+						for (auto it : g.lanes)
+						{
+							if (it->peer_info.connection != nullptr || it->resolving)
+								++active;
+						}
+						if (active >= 1) continue;
+					}
+				}
+
+				auto const now = aux::time_now32();
+				auto chosen = m_web_seeds.end();
+				for (auto it : g.lanes)
+				{
+					web_seed_t& w = *it;
+					if (w.disabled || w.removed || w.retry > now || !w.interesting)
+						continue;
+					if (!w.have_files.empty() && w.have_files.none_set())
+						continue;
+					if (w.peer_info.connection || w.resolving)
+						continue;
+					std::string const& host = w.ns_host;
+					if (g.ns && use_budget && per_host_limit > 0)
+					{
+						auto const it_host = host_inflight.find(host);
+						if (it_host != host_inflight.end()
+							&& it_host->second >= per_host_limit)
+							continue;
+					}
+					// Only one unfinished DNS lookup per host. Other lanes
+					// wait for its result (which is shared with the group).
+					if (w.endpoints.empty() && resolving_hosts.count(host))
+						continue;
+					if (g.ns && !w.endpoints.empty())
+					{
+						std::int64_t const now_ms =
+							total_milliseconds(aux::time_now().time_since_epoch());
+						bool healthy = false;
+						for (auto const& ep : w.endpoints)
+						{
+							if (m_ns_webseed_health.endpoint_cooldown_ms(host
+								, ns_web_seed_endpoint_key(ep), now_ms) == 0)
+							{
+								healthy = true;
+								break;
+							}
+						}
+						if (!healthy) continue;
+					}
+					chosen = it;
+					break;
+				}
+				if (chosen == m_web_seeds.end()) continue;
+
+				// Capture everything needed after the call: connect_to_url_seed
+				// may remove this entry on a malformed URL.
+				std::string const host = chosen->ns_host;
+				std::string const url = chosen->url;
+				bool will_resolve = false;
+				if (chosen->endpoints.empty())
+				{
+					auto const ps = web_seed_proxy(m_ses.settings(), url);
+					if ((ps.type == settings_pack::http
+							|| ps.type == settings_pack::http_pw)
+						&& ps.proxy_peer_connections)
+						will_resolve = true;
+					else if (!web_seed_hostname_via_proxy(ps, host))
+						will_resolve = true;
+				}
+				++active_web_seeds;
+				if (g.ns)
+				{
+					++ns_inflight;
+					++host_inflight[host];
+				}
+				if (will_resolve) resolving_hosts.insert(host);
+				started_any = true;
+				m_ns_connect_group_cursor = (index + 1) % groups.size();
+				connect_to_url_seed(chosen);
+			}
+			if (!started_any) break;
 		}
 	}
 

@@ -48,6 +48,8 @@ class TORRENT_EXTRA_EXPORT web_peer_connection : public web_connection_base
 
 		void on_connected() override;
 
+		void on_tick() override;
+
 		connection_type type() const override
 		{ return connection_type::url_seed; }
 
@@ -70,6 +72,10 @@ class TORRENT_EXTRA_EXPORT web_peer_connection : public web_connection_base
 		// connection and unlinks the ephemeral web_seed_t entry safely, so
 		// m_web never changes to a freed entry.
 		void ns_retire_lane();
+		void ns_stop_for_cooldown();
+		bool is_ns_web_seed_lane() const override;
+		void ns_suppress_endpoint_failure() override
+		{ m_ns_suppress_endpoint_failure = true; }
 
 	private:
 
@@ -131,6 +137,16 @@ class TORRENT_EXTRA_EXPORT web_peer_connection : public web_connection_base
 		// the number of responses we've received so far on
 		// this connection
 		int m_num_responses;
+
+		// Nodestone (NCP): time the outstanding HTTP request was sent and
+		// whether we are still waiting for its response header. The header
+		// timeout is enforced by on_tick(), independently of the body idle
+		// timeout (urlseed_timeout).
+		time_point m_ns_header_sent;
+		bool m_ns_awaiting_header = false;
+		bool m_ns_payload_received = false;
+		// Deliberate retire/cool-down disconnects must not blame the endpoint.
+		bool m_ns_suppress_endpoint_failure = false;
 };
 }
 

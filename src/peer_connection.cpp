@@ -5139,17 +5139,33 @@ namespace {
 
 		if (m_connecting)
 		{
-			int connect_timeout = m_settings.get_int(settings_pack::peer_connect_timeout);
-			if (m_peer_info) connect_timeout += 3 * m_peer_info->failcount;
+			int connect_timeout;
+			bool const is_web_seed = type() == connection_type::url_seed
+				|| type() == connection_type::http_seed;
+			bool const ns_web_seed = is_web_seed && is_ns_web_seed_lane();
+			if (ns_web_seed)
+			{
+				// Nodestone: web-seed handshakes use a dedicated, shorter
+				// timeout. Do not add the SSL grace period or the peer
+				// failcount amplification here; slow/dead HTTP sources must
+				// give their slot up quickly.
+				connect_timeout = m_settings.get_int(settings_pack::ns_web_seed_connect_timeout);
+				if (connect_timeout <= 0) connect_timeout = std::numeric_limits<int>::max() / 2;
+			}
+			else
+			{
+				connect_timeout = m_settings.get_int(settings_pack::peer_connect_timeout);
+				if (m_peer_info) connect_timeout += 3 * m_peer_info->failcount;
 
-			// SSL and i2p handshakes are slow
-			if (is_ssl(m_socket))
-				connect_timeout += 10;
+				// SSL and i2p handshakes are slow
+				if (is_ssl(m_socket))
+					connect_timeout += 10;
 
 #if TORRENT_USE_I2P
-			if (is_i2p(m_socket))
-				connect_timeout += 20;
+				if (is_i2p(m_socket))
+					connect_timeout += 20;
 #endif
+			}
 
 			if (d > seconds(connect_timeout)
 				&& can_disconnect(errors::timed_out))

@@ -514,6 +514,15 @@ namespace libtorrent::aux {
 		// finish the connection attempt
 		bool is_connecting() const { return m_connecting; }
 
+		// Nodestone: true only for an HTTP lane that belongs to an NS source
+		// group. Plain web seeds sharing the same NS torrent keep the regular
+		// connect timeout.
+		virtual bool is_ns_web_seed_lane() const { return false; }
+
+		// Deliberate NS retire/cool-down disconnects must not count as
+		// endpoint failures.
+		virtual void ns_suppress_endpoint_failure() {}
+
 		// trust management.
 		virtual void received_valid_data(piece_index_t index);
 		// returns false if the peer should not be
@@ -545,6 +554,8 @@ namespace libtorrent::aux {
 		// normal request_queue_time model take over again.
 		void set_ns_sched_queue_size(int blocks);
 		int ns_sched_queue_size() const { return m_ns_sched_queue_size; }
+		void set_ns_sched_blocked(bool blocked) { m_ns_sched_blocked = blocked; }
+		bool ns_sched_blocked() const { return m_ns_sched_blocked; }
 
 		// compares this connection against the given connection
 		// for which one is more eligible for an unchoke.
@@ -1103,6 +1114,7 @@ namespace libtorrent::aux {
 		// Nodestone (NCP) scheduler override. 0 means "not managed by the
 		// scheduler"; otherwise it is the block limit for this connection.
 		std::uint16_t m_ns_sched_queue_size = 0;
+		bool m_ns_sched_blocked = false;
 
 		// if set to non-zero, this peer will always prefer
 		// to request entire n pieces, rather than blocks.

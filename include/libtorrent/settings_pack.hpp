@@ -1141,7 +1141,7 @@ namespace aux {
 			// available so downloads and protocol keepalives still progress.
 			// This is an internal switch used to enforce an upload quota.
 			ns_block_upload,
-
+			ns_web_seed_connection_budget,
 			max_bool_setting_internal
 		};
 
@@ -2288,6 +2288,27 @@ namespace aux {
 			// torrent whose sources are all dead would keep reconnecting
 			// forever. Default 24.
 			ns_web_seed_stall_limit,
+
+			// Nodestone extension: seconds a web-seed connection attempt
+			// (TCP connect, proxy connect and TLS handshake) may take. This
+			// replaces peer_connect_timeout and its SSL/failcount extensions
+			// for web seeds only. Default 8. 0 disables the check.
+			ns_web_seed_connect_timeout,
+
+			// Nodestone extension: seconds a web-seed connection may wait for
+			// the HTTP response header after sending a request. Default 8.
+			// 0 disables the check.
+			ns_web_seed_response_timeout,
+
+			// Nodestone extension: maximum number of web-seed lanes per host
+			// that are still resolving or connecting (not yet connected).
+			// Connected lanes do not count. Default 8. 0 means unlimited.
+			ns_web_seed_connections_per_host,
+
+			// Nodestone extension: maximum number of web-seed lanes in one
+			// torrent that are still resolving or connecting. Connected lanes
+			// do not count. Default 16. 0 means unlimited.
+			ns_web_seed_connections_total,
 
 			max_int_setting_internal
 		};

@@ -82,6 +82,12 @@ struct config
 	double slow_min_bps = 32 * 1024;
 	std::int64_t slow_grace_ms = 4000;
 
+	// The first positive sample is instantaneous, not an average. Damp its
+	// long-term contribution so a single burst cannot immediately make a new
+	// lane look established; rate_short still uses the instantaneous sample so
+	// request caps respond promptly.
+	double first_long_damping = 0.3;
+
 	// After a connection failure, do not request from it until this time has
 	// elapsed. The caller may extend the backoff with on_failure().
 	std::int64_t cooldown_ms = 15000;
@@ -207,7 +213,7 @@ public:
 					if (inst > 0.0)
 					{
 						e.rate_short = inst;
-						e.rate_long = inst;
+						e.rate_long = inst * m_cfg.first_long_damping;
 						e.has_rate = true;
 					}
 				}
@@ -355,6 +361,12 @@ public:
 		return it == m_entries.end() ? 0.0 : it->second.rate_long;
 	}
 
+	bool has_rate(std::uint64_t id) const
+	{
+		auto it = m_entries.find(id);
+		return it != m_entries.end() && it->second.has_rate;
+	}
+
 	bool is_slow(std::uint64_t id, std::int64_t now_ms) const
 	{
 		auto it = m_entries.find(id);
@@ -438,6 +450,363 @@ private:
 	config m_cfg;
 	std::unordered_map<std::uint64_t, entry> m_entries;
 	std::map<std::string, group_info> m_groups;
+};
+
+// Per-torrent lane target smoothing. target_lanes() above is a pure snapshot
+// of the current rate estimate; applying its result every tick directly makes
+// startup create the whole connection budget at once and makes the 4 s
+// byte-weight -> rate transition oscillate. This controller keeps the applied
+// target per group and smooths both directions:
+//
+//   * startup: the first tick allocates at most startup_first_tick_lanes lanes
+//     in total; later ticks grow by at most max(2, current_total / 2) and by at
+//     most max(2, current_group / 2) per group;
+//   * during the startup boost window targets never shrink from raw target
+//     recomputation (health/stall overrides live in the torrent layer);
+//   * after the boost, a raw target must persist for hysteresis_ticks ticks and
+//     differ from the current target by at least max(1, current * ratio)
+//     before it is applied;
+//   * shrinking is limited to removable_extra_lanes (idle or measured extra
+//     lanes supplied by the caller) and always keeps at least one lane;
+//   * after a growth step, if the group rate grows by less than the
+//     saturation threshold over the observation window, growth for that group
+//     is frozen for saturation_freeze_ticks ticks.
+struct lane_control_config
+{
+	std::uint32_t startup_first_tick_lanes = 8;
+	std::int64_t startup_boost_ms = 4000;
+	int hysteresis_ticks = 3;
+	double hysteresis_ratio = 0.15;
+	int saturation_window_ticks = 2;
+	double saturation_growth_ratio = 0.10;
+	int saturation_freeze_ticks = 2;
+};
+
+struct lane_group_stats
+{
+	double rate = 0.0;
+	std::uint32_t removable_extra_lanes = 0;
+};
+
+class lane_controller
+{
+public:
+	explicit lane_controller(lane_control_config cfg = lane_control_config())
+		: m_cfg(cfg) {}
+
+	lane_control_config const& cfg() const { return m_cfg; }
+
+	std::map<std::string, std::uint32_t> update(
+		std::int64_t const now_ms
+		, std::map<std::string, std::uint32_t> const& raw_targets
+		, std::map<std::string, lane_group_stats> const& stats
+		, std::uint32_t const max_total_lanes
+		, std::uint32_t const max_lanes_per_group)
+	{
+		if (!m_started)
+		{
+			m_started = true;
+			m_start_ms = now_ms;
+		}
+
+		auto const raw_for = [&](std::string const& group) -> std::uint32_t
+		{
+			auto const it = raw_targets.find(group);
+			if (it == raw_targets.end()) return 0;
+			return std::min(it->second, max_lanes_per_group);
+		};
+
+		if (m_ticks == 0)
+		{
+			for (auto const& kv : raw_targets)
+			{
+				group_state& st = m_groups[kv.first];
+				st = group_state();
+				st.current = 0;
+				st.pending = 0;
+			}
+
+			std::uint32_t const cap = std::min(max_total_lanes
+				, m_cfg.startup_first_tick_lanes);
+			std::vector<std::pair<std::string, std::uint32_t>> active;
+			for (auto const& kv : raw_targets)
+			{
+				std::uint32_t const raw = raw_for(kv.first);
+				if (raw > 0) active.emplace_back(kv.first, raw);
+			}
+			std::sort(active.begin(), active.end(),
+				[](std::pair<std::string, std::uint32_t> const& a
+					, std::pair<std::string, std::uint32_t> const& b)
+				{
+					if (a.second != b.second) return a.second > b.second;
+					return a.first < b.first;
+				});
+
+			std::uint32_t used = 0;
+			for (auto const& a : active)
+			{
+				if (used >= cap) break;
+				m_groups[a.first].current = 1;
+				++used;
+			}
+			while (used < cap)
+			{
+				group_state* best = nullptr;
+				double best_score = -1.0;
+				std::string best_name;
+				for (auto const& a : active)
+				{
+					group_state& st = m_groups[a.first];
+					if (st.current >= a.second) continue;
+					double const score = double(a.second) / double(st.current + 1);
+					if (best == nullptr || score > best_score
+						|| (score == best_score && a.first < best_name))
+					{
+						best = &st;
+						best_score = score;
+						best_name = a.first;
+					}
+				}
+				if (best == nullptr) break;
+				++best->current;
+				++used;
+			}
+			++m_ticks;
+			return snapshot();
+		}
+
+		bool const in_boost = now_ms - m_start_ms < m_cfg.startup_boost_ms;
+		++m_ticks;
+
+		for (auto const& kv : raw_targets)
+			m_groups.emplace(kv.first, group_state());
+
+		auto const stats_for = [&](std::string const& group) -> lane_group_stats
+		{
+			auto const it = stats.find(group);
+			return it == stats.end() ? lane_group_stats() : it->second;
+		};
+
+		// Evaluate saturation observations started by earlier growth steps.
+		for (auto& kv : m_groups)
+		{
+			group_state& st = kv.second;
+			if (!st.sat_active) continue;
+			--st.sat_ticks_left;
+			if (st.sat_ticks_left > 0) continue;
+			double const rate = stats_for(kv.first).rate;
+			double growth = 0.0;
+			if (st.sat_baseline_rate > 0.0)
+				growth = rate / st.sat_baseline_rate - 1.0;
+			else if (rate > 0.0)
+				growth = 1.0;
+			if (growth < m_cfg.saturation_growth_ratio)
+				st.freeze_ticks = m_cfg.saturation_freeze_ticks;
+			st.sat_active = false;
+		}
+
+		std::uint64_t current_total = 0;
+		for (auto const& kv : m_groups) current_total += kv.second.current;
+		std::uint32_t total_headroom = 0;
+		if (max_total_lanes > current_total)
+			total_headroom = std::uint32_t(max_total_lanes
+				- std::min<std::uint64_t>(current_total, max_total_lanes));
+		std::uint32_t growth_budget = std::max<std::uint32_t>(2
+			, std::uint32_t(current_total / 2));
+		growth_budget = std::min(growth_budget, total_headroom);
+
+		std::map<std::string, std::uint32_t> grow_desired;
+		for (auto& kv : m_groups)
+		{
+			std::string const& name = kv.first;
+			group_state& st = kv.second;
+			std::uint32_t const raw = raw_for(name);
+
+			if (raw < st.current)
+			{
+				std::uint32_t const diff = st.current - raw;
+				double const threshold = std::max(1.0
+					, double(st.current) * m_cfg.hysteresis_ratio);
+				if (in_boost || double(diff) < threshold)
+				{
+					st.pending = raw;
+					st.pending_ticks = 0;
+					continue;
+				}
+				if (st.pending == raw && st.pending_ticks > 0)
+					++st.pending_ticks;
+				else
+				{
+					st.pending = raw;
+					st.pending_ticks = 1;
+				}
+				if (st.pending_ticks < m_cfg.hysteresis_ticks) continue;
+
+				std::uint32_t const removable = stats_for(name).removable_extra_lanes;
+				std::uint32_t const max_dec = std::min(diff
+					, std::min(removable, st.current - 1));
+				if (max_dec > 0)
+				{
+					st.current -= max_dec;
+					st.pending_ticks = 0;
+					st.sat_active = false;
+				}
+			}
+			else if (raw > st.current)
+			{
+				std::uint32_t const diff = raw - st.current;
+				double const threshold = std::max(1.0
+					, double(st.current) * m_cfg.hysteresis_ratio);
+				if (double(diff) < threshold || st.freeze_ticks > 0)
+				{
+					st.pending = raw;
+					st.pending_ticks = 0;
+					continue;
+				}
+				if (in_boost)
+				{
+					// During the startup boost growth skips the multi-tick
+					// hysteresis wait, but the per-tick per-group cap below
+					// and the global growth_budget distribution still apply.
+					std::uint32_t const cap = std::max<std::uint32_t>(2
+						, st.current / 2);
+					grow_desired[name] = std::min(diff, cap);
+					continue;
+				}
+				if (st.pending == raw && st.pending_ticks > 0)
+					++st.pending_ticks;
+				else
+				{
+					st.pending = raw;
+					st.pending_ticks = 1;
+				}
+				if (st.pending_ticks < m_cfg.hysteresis_ticks) continue;
+				std::uint32_t const cap = std::max<std::uint32_t>(2
+					, st.current / 2);
+				grow_desired[name] = std::min(diff, cap);
+			}
+			else
+			{
+				st.pending = raw;
+				st.pending_ticks = 0;
+			}
+		}
+
+		if (!grow_desired.empty() && growth_budget > 0)
+		{
+			std::uint64_t desired_sum = 0;
+			for (auto const& kv : grow_desired) desired_sum += kv.second;
+			std::map<std::string, std::uint32_t> granted;
+			if (desired_sum <= growth_budget)
+			{
+				for (auto const& kv : grow_desired) granted[kv.first] = kv.second;
+			}
+			else
+			{
+				struct share
+				{
+					std::string name;
+					std::uint32_t base;
+					double rem;
+				};
+				std::vector<share> shares;
+				std::uint32_t base_sum = 0;
+				for (auto const& kv : grow_desired)
+				{
+					double const exact = double(growth_budget)
+						* double(kv.second) / double(desired_sum);
+					std::uint32_t const base = std::uint32_t(exact);
+					shares.push_back({kv.first, base, exact - double(base)});
+					base_sum += base;
+					if (base > 0) granted[kv.first] = base;
+				}
+				std::sort(shares.begin(), shares.end(),
+					[](share const& a, share const& b)
+					{
+						if (a.rem != b.rem) return a.rem > b.rem;
+						return a.name < b.name;
+					});
+				std::uint32_t extra = growth_budget - base_sum;
+				for (std::size_t i = 0; i < shares.size() && extra > 0; ++i)
+				{
+					if (granted[shares[i].name] >= grow_desired[shares[i].name])
+						continue;
+					++granted[shares[i].name];
+					--extra;
+				}
+			}
+
+			for (auto const& kv : granted)
+			{
+				if (kv.second == 0) continue;
+				group_state& st = m_groups[kv.first];
+				st.current += kv.second;
+				st.pending_ticks = 0;
+				if (!in_boost)
+				{
+					st.sat_active = true;
+					st.sat_baseline_rate = stats_for(kv.first).rate;
+					st.sat_ticks_left = std::max(1
+						, m_cfg.saturation_window_ticks);
+				}
+			}
+		}
+
+		for (auto& kv : m_groups)
+		{
+			if (kv.second.freeze_ticks > 0) --kv.second.freeze_ticks;
+		}
+		return snapshot();
+	}
+
+	void reset_group(std::string const& group, std::uint32_t const current)
+	{
+		group_state& st = m_groups[group];
+		st.current = current;
+		st.pending = current;
+		st.pending_ticks = 0;
+		st.freeze_ticks = 0;
+		st.sat_active = false;
+		st.sat_ticks_left = 0;
+		st.sat_baseline_rate = 0.0;
+	}
+
+	std::uint32_t current_target(std::string const& group) const
+	{
+		auto const it = m_groups.find(group);
+		return it == m_groups.end() ? 0 : it->second.current;
+	}
+
+	int freeze_ticks_remaining(std::string const& group) const
+	{
+		auto const it = m_groups.find(group);
+		return it == m_groups.end() ? 0 : it->second.freeze_ticks;
+	}
+
+private:
+	struct group_state
+	{
+		std::uint32_t current = 0;
+		std::uint32_t pending = 0;
+		int pending_ticks = 0;
+		int freeze_ticks = 0;
+		bool sat_active = false;
+		int sat_ticks_left = 0;
+		double sat_baseline_rate = 0.0;
+	};
+
+	std::map<std::string, std::uint32_t> snapshot() const
+	{
+		std::map<std::string, std::uint32_t> result;
+		for (auto const& kv : m_groups) result[kv.first] = kv.second.current;
+		return result;
+	}
+
+	lane_control_config m_cfg;
+	bool m_started = false;
+	std::int64_t m_start_ms = 0;
+	std::uint64_t m_ticks = 0;
+	std::map<std::string, group_state> m_groups;
 };
 
 } // namespace ns_sched

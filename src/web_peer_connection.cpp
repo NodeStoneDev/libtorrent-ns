@@ -73,6 +73,7 @@ web_peer_connection::web_peer_connection(peer_connection_args& pack
 	, m_chunk_pos(0)
 	, m_partial_chunk_header(0)
 	, m_num_responses(0)
+	, m_ns_header_sent(aux::time_now())
 {
 	INVARIANT_CHECK;
 
@@ -194,6 +195,12 @@ void clear_expensive_pieces(
 
 void web_peer_connection::on_connected()
 {
+	m_ns_awaiting_header = false;
+	m_ns_payload_received = false;
+	if (m_web)
+		m_web->ns_connected_since_ms =
+			total_milliseconds(aux::time_now().time_since_epoch());
+
 	peer_id pid;
 	aux::random_bytes(pid);
 	set_pid(pid);
@@ -272,6 +279,23 @@ void web_peer_connection::on_connected()
 	web_connection_base::on_connected();
 }
 
+void web_peer_connection::on_tick()
+{
+	if (!m_web || m_web->ns_lane_group.empty()) return;
+	if (!m_ns_awaiting_header) return;
+	int const timeout = m_settings.get_int(settings_pack::ns_web_seed_response_timeout);
+	std::int64_t const elapsed_ms =
+		total_milliseconds(aux::time_now() - m_ns_header_sent);
+	if (ns_webseed_timeout_expired(elapsed_ms, timeout))
+	{
+#ifndef TORRENT_DISABLE_LOGGING
+		peer_log(peer_log_alert::info, peer_log_alert::web_seed
+			, "response header timeout: %s", m_url.c_str());
+#endif
+		disconnect(errors::timed_out, operation_t::bittorrent, failure);
+	}
+}
+
 void web_peer_connection::disconnect(error_code const& ec
 	, operation_t op, disconnect_severity_t const error)
 {
@@ -301,7 +325,34 @@ void web_peer_connection::disconnect(error_code const& ec
 	}
 
 	bool attempt_next_endpoint = false;
-	if ((op == operation_t::connect || op == operation_t::ssl_handshake)
+	auto t = associated_torrent().lock();
+	bool const ns_lane = m_web && !m_web->ns_lane_group.empty();
+	// Timeouts report normal severity to preserve libtorrent's peer semantics,
+	// but for an NS lane they are endpoint failures too (response header
+	// timeout and response-body inactivity). Deliberate NS disconnects set
+	// m_ns_suppress_endpoint_failure first.
+	bool const ns_timeout_failure = ec == errors::timed_out
+		|| ec == errors::timed_out_inactivity;
+	bool const ns_failure = ns_lane && !m_ns_suppress_endpoint_failure
+		&& (error >= failure || ns_timeout_failure);
+	if (ns_failure && m_web && t)
+	{
+		// Shared per-endpoint health: every failure severity (connect/TLS,
+		// response-header timeout, HTTP parse/range/location errors) cools
+		// the endpoint with backoff and resets this lane's rate estimate.
+		// Switch immediately only when another healthy endpoint exists.
+		std::int64_t const backoff = t->ns_web_seed_connect_failed(
+			*m_web, m_web->ns_last_endpoint);
+		attempt_next_endpoint = t->ns_web_seed_has_healthy_endpoint(*m_web);
+		m_web->retry = attempt_next_endpoint ? aux::time_now32()
+			: aux::time_now32() + seconds32(int((backoff + 999) / 1000));
+	}
+	else if (ns_failure && m_web)
+	{
+		m_web->retry = aux::time_now32()
+			+ seconds32(m_settings.get_int(settings_pack::urlseed_wait_retry));
+	}
+	else if ((op == operation_t::connect || op == operation_t::ssl_handshake)
 		&& m_web && !m_web->endpoints.empty())
 	{
 		// This endpoint did not work. Drop it so that the next attempt uses
@@ -330,8 +381,6 @@ void web_peer_connection::disconnect(error_code const& ec
 			+ seconds32(m_settings.get_int(settings_pack::urlseed_wait_retry)));
 		TORRENT_ASSERT(m_web->retry > aux::time_now32());
 	}
-
-	auto t = associated_torrent().lock();
 
 	if (!m_requests.empty() && !m_file_requests.empty() && !m_piece.empty() && m_web
 		&& int(m_piece.size()) < m_requests.front().length)
@@ -369,7 +418,8 @@ void web_peer_connection::disconnect(error_code const& ec
 			, std::bind(&aux::torrent::maybe_connect_web_seeds, t));
 	}
 
-	if (error >= failure && !attempt_next_endpoint)
+	if (error >= failure && !attempt_next_endpoint
+		&& !(m_web && !m_web->ns_lane_group.empty()))
 	{
 		m_web->retry = std::max(m_web->retry, aux::time_now32()
 			+ seconds32(m_settings.get_int(settings_pack::urlseed_wait_retry)));
@@ -386,6 +436,12 @@ void web_peer_connection::disconnect(error_code const& ec
 	peer_connection::disconnect(ec, op, error);
 	TORRENT_ASSERT(m_web->resolving == false);
 	m_web->peer_info.connection = nullptr;
+	m_web->ns_connected_since_ms = -1;
+}
+
+bool web_peer_connection::is_ns_web_seed_lane() const
+{
+	return m_web != nullptr && !m_web->ns_lane_group.empty();
 }
 
 piece_block_progress web_peer_connection::downloading_piece_progress() const
@@ -674,6 +730,11 @@ void web_peer_connection::write_request(peer_request const& r)
 #endif
 
 	send_buffer(request);
+	if (!m_ns_awaiting_header && !m_parser.header_finished())
+	{
+		m_ns_awaiting_header = true;
+		m_ns_header_sent = aux::time_now();
+	}
 }
 
 namespace {
@@ -813,8 +874,17 @@ void web_peer_connection::disable(error_code const& ec)
 void web_peer_connection::ns_retire_lane()
 {
 	if (m_web == nullptr) return;
+	m_ns_suppress_endpoint_failure = true;
 	m_web->interesting = false;
 	disable(errors::timed_out);
+}
+
+void web_peer_connection::ns_stop_for_cooldown()
+{
+	if (is_disconnecting()) return;
+	m_ns_suppress_endpoint_failure = true;
+	disconnect(errors::timed_out, operation_t::bittorrent
+		, peer_connection_interface::normal);
 }
 
 void web_peer_connection::handle_redirect(int const bytes_left)
@@ -1061,6 +1131,7 @@ void web_peer_connection::on_receive(error_code const& error
 
 			m_body_start = m_parser.body_start();
 			m_received_body = 0;
+			m_ns_awaiting_header = false;
 		}
 
 		// we just completed reading the header
@@ -1286,6 +1357,11 @@ void web_peer_connection::on_receive(error_code const& error
 					handle_padfile();
 					if (is_disconnecting())
 						return;
+					if (!m_file_requests.empty())
+					{
+						m_ns_awaiting_header = true;
+						m_ns_header_sent = aux::time_now();
+					}
 					break;
 				}
 
@@ -1321,6 +1397,11 @@ void web_peer_connection::on_receive(error_code const& error
 				handle_padfile();
 				if (is_disconnecting())
 					return;
+				if (!m_file_requests.empty())
+				{
+					m_ns_awaiting_header = true;
+					m_ns_header_sent = aux::time_now();
+				}
 			}
 		}
 
@@ -1335,6 +1416,14 @@ done:
 
 void web_peer_connection::incoming_payload(char const* buf, int len)
 {
+	if (len > 0 && !m_ns_payload_received && m_web)
+	{
+		if (auto t = associated_torrent().lock())
+		{
+			m_ns_payload_received = true;
+			t->ns_web_seed_payload_received(*m_web);
+		}
+	}
 	received_bytes(len, 0);
 	m_received_body += len;
 
