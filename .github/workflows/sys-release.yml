@@ -265,6 +265,11 @@ jobs:
         shell: bash
         run: |
           command -v ninja >/dev/null 2>&1 || choco install ninja -y --no-progress
+      - name: Ensure NASM is available
+        shell: bash
+        run: |
+          choco install nasm -y --no-progress
+          echo "C:/Program Files/NASM" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@v4
         with:
           name: boost-headers
