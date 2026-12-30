@@ -1,6 +1,6 @@
 # libtorrent-ns-sys
 
-`libtorrent-ns-sys` 提供 NodeStone `libtorrent-ns` 2.1.3-ns.1 的预编译原生库、完整头文件、
+`libtorrent-ns-sys` 提供 NodeStone `libtorrent-ns` 2.1.3-ns.2 的预编译原生库、完整头文件、
 许可证和 Cargo 构建元数据。本 crate 不包含 Rust FFI 绑定，也不在编译时运行 C/C++ 编译器。
 
 ## 支持的平台
@@ -25,7 +25,7 @@ Windows 只支持 GNU/gnullvm 环境；`target_env = "msvc"` 会得到明确的�
 
 ```toml
 [dependencies]
-libtorrent-ns-sys = "=2.1.3-ns.1"
+libtorrent-ns-sys = "=2.1.3-ns.2"
 ```
 
 ```rust
@@ -45,6 +45,20 @@ fn main() {
 `DEP_*` 环境变量（没有 `DEP_LIBTORRENT_NS_SYS_INCLUDE_DIR` 或 `..._BIN_DIR`）。Windows 原生库依赖
 `bin/` 中的运行时 DLL；使用动态库的程序或测试需要把该目录加入运行时搜索路径。
 
+## C/C++ 编译宏
+
+使用本 crate 的头文件编译 C++ 时，必须定义与预编译原生库一致的 libtorrent 配置宏：
+`TORRENT_ABI_VERSION=2`、`TORRENT_USE_OPENSSL`、`TORRENT_SSL_PEERS`、
+`TORRENT_USE_LIBCRYPTO` 和 `TORRENT_USE_RTC=0`。缺少这些宏会使头文件布局或内联实现与
+动态库不一致，部分配置下还会直接触发编译错误。例如 `g++` 至少需要：
+
+```bash
+g++ -std=c++17 -I"$PREFIX/include" -L"$PREFIX/lib" \
+  -DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_SSL_PEERS \
+  -DTORRENT_USE_LIBCRYPTO -DTORRENT_USE_RTC=0 \
+  your_source.cpp -ltorrent-rasterbar
+```
+
 ## 原生负载
 
 每个平台 crate 的 `native/` 目录是完整前缀，包含：
@@ -55,7 +69,7 @@ fn main() {
 - `share/libtorrent-ns/manifest.json` 与 `build-info.txt`，记录版本、commit、ABI、trim
   级别和每个文件的 SHA-256。
 
-所有平台使用同一版本 `2.1.3-ns.1`，上游版本为 libtorrent `2.1.3`。`trim_level` 固定为 `0`，
+所有平台使用同一版本 `2.1.3-ns.2`，上游版本为 libtorrent `2.1.3`。`trim_level` 固定为 `0`，
 即不裁剪 libtorrent-ns 公共 API。OpenSSL `3.6.2` 静态链接进 libtorrent-ns 动态库，Boost
 `1.92.0` 只提供头文件。
 

@@ -39,6 +39,16 @@ def canonicalize(crate: Path, name: str, version: str) -> None:
         package_dir = root / f"{name}-{version}"
         if not (package_dir / "Cargo.toml").is_file():
             die(f"{crate} does not contain {name}-{version}/Cargo.toml")
+        # Artifact transfer does not preserve Unix permission bits. Cargo only
+        # keeps the user execute bit when repacking, so restore it explicitly
+        # or the published shared library becomes 0644.
+        native_lib = package_dir / "native/lib"
+        if native_lib.is_dir():
+            for library in native_lib.iterdir():
+                if library.is_file() and (
+                    library.name.endswith(".dylib") or ".so" in library.name
+                ):
+                    library.chmod(0o755)
         result = subprocess.run(
             [
                 "cargo",

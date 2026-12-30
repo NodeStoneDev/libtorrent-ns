@@ -13,13 +13,13 @@ cargo fmt --manifest-path crates/Cargo.toml --all
 
 ## 版本规则
 
-当前发布版本为 `2.1.3-ns.1`。一次发版需要同时更新以下位置：
+当前发布版本为 `2.1.3-ns.2`。一次发版需要同时更新以下位置：
 
 - `crates/Cargo.toml` 的 `workspace.package.version`；
 - `crates/libtorrent-ns-sys/Cargo.toml` 中六个平台的 `version` 约束；
 - `include/libtorrent/ns_version.hpp` 的 `LIBTORRENT_NS_VERSION`；
 - `src/version.cpp` 中实现若使用了字面版本；
-- Git tag `ns-v<版本>`（例如 `ns-v2.1.3-ns.1`）。该 tag 前缀不会触发上游
+- Git tag `ns-v<版本>`（例如 `ns-v2.1.3-ns.2`）。该 tag 前缀不会触发上游
   libtorrent 的 `v*` 发布工作流。
 
 `meta` CI job 会校验 tag、workspace 版本和 `ns_version.hpp` 是否一致。
@@ -57,7 +57,7 @@ python3 scripts/sys/pack-prefix.py \
   --openssl-include <前缀>/include \
   --boost-license <boost根目录>/LICENSE_1_0.txt \
   --openssl-license <OpenSSL源码>/LICENSE.txt \
-  --target windows-x64 --release 2.1.3-ns.1 \
+  --target windows-x64 --release 2.1.3-ns.2 \
   --commit "$(git rev-parse HEAD)" --out crates/platforms/windows-x64
 CXX=g++ bash scripts/sys/smoke-native.sh crates/platforms/windows-x64/native
 ```
@@ -72,6 +72,10 @@ Linux 打包前会用 `patchelf --set-soname` 固定 SONAME，macOS 用 `install
 `pack-prefix.py` 输出 `native/include`、`native/lib`、`native/bin`（Windows）、许可证、
 `native/share/libtorrent-ns/build-info.txt` 与带逐文件 SHA-256 的 `manifest.json`。
 原生负载不提交到 Git，由 `.gitignore` 排除。
+GitHub artifact 传输不保留 Unix 执行位，因此 `canonicalize-crates.py` 与
+`publish-crates.py` 在重新打包前显式把 Linux/macOS 动态库设为 `0755`，
+`make-release-assets.py` 也在 tarball 中写入 `0755`；`verify-platform-crate.py`
+会校验 `.so`/`.dylib` 的用户执行位。
 
 ## CI 工作流
 
@@ -109,14 +113,14 @@ registry 地址。Cargo 在把已提取的 `.crate` 重新打包时还会再规�
 
 ## 首次发布与 OIDC 启用
 
-1. 提交代码并推送 `ns-v2.1.3-ns.1` tag。等待所有构建、`package`、`github-release`
+1. 提交代码并推送 `ns-v2.1.3-ns.2` tag。等待所有构建、`package`、`github-release`
    job 成功；`publish-crates` 会在 OIDC 变量未开启时跳过。
 2. 在 crates.io 生成一次性发布 token。下载该次 workflow run 的 `sys-dist` artifact，
    解压后在仓库根目录运行：
 
    ```bash
    CARGO_REGISTRY_TOKEN=<一次性token> \
-     python3 scripts/sys/publish-crates.py ns-v2.1.3-ns.1 <解压目录>
+     python3 scripts/sys/publish-crates.py ns-v2.1.3-ns.2 <解压目录>
    ```
 
    脚本按六个平台 → 父 crate 的顺序发布；已存在的版本必须 checksum 一致才会跳过，

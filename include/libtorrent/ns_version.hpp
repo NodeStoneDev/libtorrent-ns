@@ -14,12 +14,12 @@ see LICENSE file.
 
 // The upstream libtorrent version is not sufficient to identify this fork:
 // NS releases can change independently while keeping the same upstream base.
-#define LIBTORRENT_NS_VERSION "2.1.3-ns.1"
+#define LIBTORRENT_NS_VERSION "2.1.3-ns.2"
 #define LIBTORRENT_NS_ABI 1
 
 namespace libtorrent {
 
-	// The exact NodeStone fork release string, for example "2.1.3-ns.1".
+	// The exact NodeStone fork release string, for example "2.1.3-ns.2".
 	constexpr char const* ns_version_str = LIBTORRENT_NS_VERSION;
 
 	// Bump this when the NS-specific C++ surface or ABI changes.

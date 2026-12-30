@@ -25,6 +25,7 @@ def main() -> int:
 
     prefix = f"{args.name}-{args.version}/"
     files: dict[str, bytes] = {}
+    shared_library_modes: dict[str, int] = {}
     try:
         with tarfile.open(args.crate, "r:gz") as archive:
             for member in archive.getmembers():
@@ -40,8 +41,16 @@ def main() -> int:
                 if extracted is None:
                     die(f"cannot read {member.name}")
                 files[relative] = extracted.read()
+                if relative.startswith("native/lib/") and (
+                    relative.endswith(".dylib") or ".so" in PurePosixPath(relative).name
+                ):
+                    shared_library_modes[relative] = member.mode
     except (OSError, tarfile.TarError) as error:
         die(f"cannot read {args.crate}: {error}")
+
+    for relative, mode in shared_library_modes.items():
+        if not (mode & 0o100):
+            die(f"{args.crate} native shared library {relative} is not executable (mode {mode:o})")
 
     manifest_bytes = files.get("native/share/libtorrent-ns/manifest.json")
     if manifest_bytes is None:

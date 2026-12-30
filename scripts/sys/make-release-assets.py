@@ -49,14 +49,25 @@ def write_tarball(native: Path, destination: Path) -> None:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=SOURCE_DATE_EPOCH) as gz:
             with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as archive:
                 for path in files:
+                    relative = path.relative_to(native).as_posix()
                     info = archive.gettarinfo(
-                        str(path), arcname=path.relative_to(native).as_posix()
+                        str(path), arcname=relative
                     )
                     info.uid = 0
                     info.gid = 0
                     info.uname = ""
                     info.gname = ""
                     info.mtime = SOURCE_DATE_EPOCH
+                    # GitHub artifact transfer strips executable bits from the
+                    # native payload. Set archive modes explicitly instead of
+                    # relying on the staging filesystem.
+                    name = Path(relative).name
+                    if relative.startswith("lib/") and (
+                        name.endswith(".dylib") or ".so" in name
+                    ):
+                        info.mode = 0o755
+                    else:
+                        info.mode = 0o644
                     with path.open("rb") as stream:
                         archive.addfile(info, stream)
 

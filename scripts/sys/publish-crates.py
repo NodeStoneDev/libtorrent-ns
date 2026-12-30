@@ -99,10 +99,20 @@ def publish_one(name: str, version: str, artifact: Path, token: str) -> None:
     with tempfile.TemporaryDirectory(prefix=f"publish-{name}-") as temp:
         root = Path(temp)
         with tarfile.open(artifact, "r:gz") as archive:
-            archive.extractall(root)
+            archive.extractall(root, filter="data")
         manifests = sorted(root.glob(f"{name}-{version}/Cargo.toml"))
         if len(manifests) != 1:
             die(f"{artifact} does not contain {name}-{version}/Cargo.toml")
+        # Keep the executable bit on shared libraries before Cargo repacks the
+        # extracted crate for upload. Without this, Linux/macOS cargo publish
+        # can turn native/lib/*.so or *.dylib into mode 0644.
+        native_lib = manifests[0].parent / "native/lib"
+        if native_lib.is_dir():
+            for library in native_lib.iterdir():
+                if library.is_file() and (
+                    library.name.endswith(".dylib") or ".so" in library.name
+                ):
+                    library.chmod(0o755)
         env = os.environ.copy()
         env["CARGO_REGISTRY_TOKEN"] = token
         result = subprocess.run(

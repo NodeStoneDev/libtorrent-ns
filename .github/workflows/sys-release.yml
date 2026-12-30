@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag to package, for example ns-v2.1.3-ns.1"
+        description: "Release tag to package, for example ns-v2.1.3-ns.2"
         required: false
-        default: "ns-v2.1.3-ns.1"
+        default: "ns-v2.1.3-ns.2"
 
 permissions:
   contents: read
@@ -30,7 +30,7 @@ jobs:
       - name: Resolve and validate release identity
         id: version
         env:
-          REQUESTED_VERSION: ${{ inputs.version || 'ns-v2.1.3-ns.1' }}
+          REQUESTED_VERSION: ${{ inputs.version || 'ns-v2.1.3-ns.2' }}
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
