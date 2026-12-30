@@ -121,6 +121,7 @@ def publish_one(name: str, version: str, artifact: Path, token: str) -> None:
                 "publish",
                 "--manifest-path",
                 str(manifests[0]),
+                "--allow-dirty",
                 "--no-verify",
             ],
             cwd=manifests[0].parent,
