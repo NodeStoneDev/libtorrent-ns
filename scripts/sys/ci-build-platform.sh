@@ -28,6 +28,18 @@ command -v python >/dev/null || die "python is not on PATH"
 command -v cargo >/dev/null || die "cargo is not on PATH"
 note "platform=${PLATFORM_ID} host=${HOST_OS} temp=${TMP_ROOT}"
 
+# Git Bash on Windows puts /usr/bin ahead of the Visual Studio tools on PATH,
+# so rustc resolves `link.exe` to Git's coreutils `link` and cargo package
+# verification fails to link build scripts. Point the MSVC target linker and
+# PATH at the real link.exe from the active Visual Studio environment.
+if [[ "${HOST_OS}" == "windows" && "${CXX_VALUE}" == "cl" ]]; then
+    [[ -n "${VCToolsInstallDir:-}" ]] || die "VCToolsInstallDir is not set"
+    msvc_bin="$(cygpath -u "${VCToolsInstallDir}")bin/Hostx64/x64"
+    [[ -x "${msvc_bin}/link.exe" ]] || die "MSVC link.exe not found at ${msvc_bin}"
+    export PATH="${msvc_bin}:${PATH}"
+    export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="$(cygpath -m "${msvc_bin}/link.exe")"
+fi
+
 # Native Windows Python (used by the MSVC job outside MSYS2) needs Windows
 # paths; the MSYS2 jobs keep POSIX paths for their MSYS Python.
 win_arg() {
