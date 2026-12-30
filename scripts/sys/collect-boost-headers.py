@@ -55,23 +55,43 @@ def main() -> int:
             "\n".join(f"#include <{header}>" for header in headers) + "\n",
             encoding="utf-8",
         )
-        command = [
-            args.cxx,
-            "-std=c++17",
-            "-M",
-            "-MG",
-            "-H",
-            "-x",
-            "c++",
-            *shlex.split(args.cxxflags),
-            "-I",
-            str(lt_root),
-            "-I",
-            str(boost_root),
-            "-I",
-            str(openssl_root),
-            str(source),
-        ]
+        is_msvc = Path(args.cxx).name.lower() in {"cl", "cl.exe"}
+        if is_msvc:
+            command = [
+                args.cxx,
+                "/nologo",
+                "/std:c++17",
+                "/c",
+                "/EHsc",
+                "/showIncludes",
+                *shlex.split(args.cxxflags),
+                "/I",
+                str(lt_root),
+                "/I",
+                str(boost_root),
+                "/I",
+                str(openssl_root),
+                "/Fo" + str(temp_path / "all_headers.obj"),
+                str(source),
+            ]
+        else:
+            command = [
+                args.cxx,
+                "-std=c++17",
+                "-M",
+                "-MG",
+                "-H",
+                "-x",
+                "c++",
+                *shlex.split(args.cxxflags),
+                "-I",
+                str(lt_root),
+                "-I",
+                str(boost_root),
+                "-I",
+                str(openssl_root),
+                str(source),
+            ]
         result = subprocess.run(
             command,
             cwd=temp_path,
@@ -85,15 +105,28 @@ def main() -> int:
         # features not available on this target). Their included headers are
         # still visited by the dependency-only preprocessor; smoke compilation
         # later verifies the final set.
-        if not result.stderr:
-            die(f"{args.cxx} produced no -H include trace (exit {result.returncode})")
+        if is_msvc:
+            include_lines = [
+                line.split("Note: including file:", 1)[1].strip()
+                for line in (result.stdout + "\n" + result.stderr).splitlines()
+                if "Note: including file:" in line
+            ]
+        else:
+            include_lines = result.stderr.splitlines()
+            if not include_lines:
+                die(f"{args.cxx} produced no -H include trace (exit {result.returncode})")
 
     selected: set[Path] = set()
-    for line in result.stderr.splitlines():
-        stripped = line.lstrip(".")
-        if len(stripped) == len(line):
-            continue
-        candidate_text = stripped.strip()
+    for line in include_lines:
+        if is_msvc:
+            line = line.strip()
+        if is_msvc:
+            candidate_text = line
+        else:
+            stripped = line.lstrip(".")
+            if len(stripped) == len(line):
+                continue
+            candidate_text = stripped.strip()
         if not candidate_text:
             continue
         try:

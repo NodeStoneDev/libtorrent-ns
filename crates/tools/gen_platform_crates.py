@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the six checked-in platform crate templates.
+"""Generate the seven checked-in platform crate templates.
 
 The generated crate directories contain manifests, build scripts and small
 Rust stubs only. Native payloads under each crate's native/ directory are
@@ -14,6 +14,12 @@ TARGETS = [
     ("linux-x64", "linux_x64", "x86_64-unknown-linux-gnu", "Linux x86_64 (glibc)"),
     ("linux-arm64", "linux_arm64", "aarch64-unknown-linux-gnu", "Linux aarch64 (glibc)"),
     ("windows-x64", "windows_x64", "x86_64-pc-windows-gnu", "Windows x86_64 (GNU)"),
+    (
+        "windows-x64-msvc",
+        "windows_x64_msvc",
+        "x86_64-pc-windows-msvc",
+        "Windows x86_64 (MSVC)",
+    ),
     (
         "windows-arm64",
         "windows_arm64",

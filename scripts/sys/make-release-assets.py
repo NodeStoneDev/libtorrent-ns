@@ -20,6 +20,7 @@ PLATFORMS = [
     "macos-x64",
     "macos-arm64",
     "windows-x64",
+    "windows-x64-msvc",
     "windows-arm64",
 ]
 SOURCE_DATE_EPOCH = int(os.environ.get("SOURCE_DATE_EPOCH", "0"))

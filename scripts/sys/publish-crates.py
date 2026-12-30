@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish the seven libtorrent-ns-sys crates with checksum-based idempotency.
+"""Publish the eight libtorrent-ns-sys crates with checksum-based idempotency.
 
 Usage: publish-crates.py <release-tag-or-version> <crates-dir>
 Requires CARGO_REGISTRY_TOKEN in the environment (never printed).
@@ -26,6 +26,7 @@ PLATFORMS = [
     "macos-x64",
     "macos-arm64",
     "windows-x64",
+    "windows-x64-msvc",
     "windows-arm64",
 ]
 
@@ -155,7 +156,7 @@ def main() -> int:
         if not artifact.is_file():
             die(f"missing release crate {artifact}")
         publish_one(name, version, artifact, token)
-    note(f"all seven crates for {version} are published and checksum-verified")
+    note(f"all eight crates for {version} are published and checksum-verified")
     return 0
 
 

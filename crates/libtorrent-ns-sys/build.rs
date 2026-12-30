@@ -34,6 +34,11 @@ const PLATFORMS: &[Platform] = &[
         triple: "x86_64-pc-windows-gnu",
     },
     Platform {
+        id: "windows-x64-msvc",
+        key: "windows_x64_msvc",
+        triple: "x86_64-pc-windows-msvc",
+    },
+    Platform {
         id: "windows-arm64",
         key: "windows_arm64",
         triple: "aarch64-pc-windows-gnullvm",
@@ -66,7 +71,7 @@ fn fail(message: impl AsRef<str>) -> ! {
     panic!(
         "libtorrent-ns-sys: {}\n\
          Supported prebuilt targets: linux-x64, linux-arm64, windows-x64, \
-         windows-arm64 (GNU/gnullvm), macos-x64, macos-arm64.\n\
+         windows-x64-msvc, windows-arm64 (GNU/gnullvm), macos-x64, macos-arm64.\n\
          For a self-built prefix set NODESTONE_LIBTORRENT_NS_PREFIX.",
         message.as_ref()
     )
@@ -80,6 +85,7 @@ fn platform_for_target() -> Option<Platform> {
         ("linux", "x86_64", "gnu") => "linux-x64",
         ("linux", "aarch64", "gnu") => "linux-arm64",
         ("windows", "x86_64", "gnu") => "windows-x64",
+        ("windows", "x86_64", "msvc") => "windows-x64-msvc",
         ("windows", "aarch64", "gnu") => "windows-arm64",
         ("macos", "x86_64", _) => "macos-x64",
         ("macos", "aarch64", _) => "macos-arm64",
@@ -201,6 +207,7 @@ fn check_native_library(prefix: &Path, lib_dir: &Path) -> Result<(), String> {
             n == "libtorrent-rasterbar.dll.a"
                 || n == "libtorrent-rasterbar.a"
                 || n == "libtorrent-rasterbar.lib"
+                || n == "torrent-rasterbar.lib"
         }),
         "macos" => names.iter().any(|n| {
             n == "libtorrent-rasterbar.dylib"
@@ -217,9 +224,15 @@ fn check_native_library(prefix: &Path, lib_dir: &Path) -> Result<(), String> {
         ));
     }
     if target_os == "windows" {
-        let dll = prefix.join("bin/libtorrent-rasterbar.dll");
-        if !dll.is_file() {
-            return Err(format!("{} does not exist", dll.display()));
+        let bin = prefix.join("bin");
+        let has_dll = ["libtorrent-rasterbar.dll", "torrent-rasterbar.dll"]
+            .iter()
+            .any(|name| bin.join(name).is_file());
+        if !has_dll {
+            return Err(format!(
+                "{} contains neither libtorrent-rasterbar.dll nor torrent-rasterbar.dll",
+                bin.display()
+            ));
         }
     }
     Ok(())

@@ -22,6 +22,7 @@ TARGETS = {
     "linux-x64": "x86_64-unknown-linux-gnu",
     "linux-arm64": "aarch64-unknown-linux-gnu",
     "windows-x64": "x86_64-pc-windows-gnu",
+    "windows-x64-msvc": "x86_64-pc-windows-msvc",
     "windows-arm64": "aarch64-pc-windows-gnullvm",
     "macos-x64": "x86_64-apple-darwin",
     "macos-arm64": "aarch64-apple-darwin",
@@ -142,7 +143,12 @@ def stage_libraries(source_prefix: Path, native: Path, target: str) -> tuple[lis
     if target.startswith("windows-"):
         candidates = [
             name
-            for name in ("libtorrent-rasterbar.dll.a", "libtorrent-rasterbar.a")
+            for name in (
+                "libtorrent-rasterbar.dll.a",
+                "libtorrent-rasterbar.a",
+                "libtorrent-rasterbar.lib",
+                "torrent-rasterbar.lib",
+            )
             if (lib_dir / name).is_file()
         ]
         if not candidates:
@@ -151,8 +157,8 @@ def stage_libraries(source_prefix: Path, native: Path, target: str) -> tuple[lis
         copy_file(lib_dir / link_name, native_lib / link_name)
         source_bin = source_prefix / "bin"
         dlls = sorted(path.name for path in source_bin.glob("*.dll")) if source_bin.is_dir() else []
-        if "libtorrent-rasterbar.dll" not in dlls:
-            die(f"{source_bin} does not contain libtorrent-rasterbar.dll")
+        if not any(name in dlls for name in ("libtorrent-rasterbar.dll", "torrent-rasterbar.dll")):
+            die(f"{source_bin} does not contain a libtorrent-rasterbar DLL")
         for name in dlls:
             copy_file(source_bin / name, native_bin / name)
         return [link_name], dlls

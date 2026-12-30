@@ -1,6 +1,6 @@
 # libtorrent-ns-sys
 
-`libtorrent-ns-sys` 提供 NodeStone `libtorrent-ns` 2.1.3-ns.2 的预编译原生库、完整头文件、
+`libtorrent-ns-sys` 提供 NodeStone `libtorrent-ns` 2.1.3-ns.3 的预编译原生库、完整头文件、
 许可证和 Cargo 构建元数据。本 crate 不包含 Rust FFI 绑定，也不在编译时运行 C/C++ 编译器。
 
 ## 支持的平台
@@ -12,10 +12,13 @@
 | macOS x86_64 | `x86_64-apple-darwin` | `libtorrent-ns-sys-macos-x64` |
 | macOS arm64 | `aarch64-apple-darwin` | `libtorrent-ns-sys-macos-arm64` |
 | Windows x86_64（GNU） | `x86_64-pc-windows-gnu` | `libtorrent-ns-sys-windows-x64` |
+| Windows x86_64（MSVC） | `x86_64-pc-windows-msvc` | `libtorrent-ns-sys-windows-x64-msvc` |
 | Windows arm64（gnullvm） | `aarch64-pc-windows-gnullvm` | `libtorrent-ns-sys-windows-arm64` |
 
-Windows 只支持 GNU/gnullvm 环境；`target_env = "msvc"` 会得到明确的编译错误。其余 target
-同样会在构建脚本中报错，而不是提供一个无法链接的载荷。
+Windows x64 同时支持 GNU 与 MSVC 环境（Windows arm64 为 gnullvm）。其余 target
+会在构建脚本中报错，而不是提供一个无法链接的载荷。MSVC 负载的导入库为
+`torrent-rasterbar.lib`、动态库为 `torrent-rasterbar.dll`，`bin/` 还带有
+app-local 的 Visual C++ CRT 运行时 DLL；GNU 负载沿用 `libtorrent-rasterbar` 命名。
 
 ## 使用
 
@@ -25,7 +28,7 @@ Windows 只支持 GNU/gnullvm 环境；`target_env = "msvc"` 会得到明确的�
 
 ```toml
 [dependencies]
-libtorrent-ns-sys = "=2.1.3-ns.2"
+libtorrent-ns-sys = "=2.1.3-ns.3"
 ```
 
 ```rust
@@ -57,6 +60,16 @@ g++ -std=c++17 -I"$PREFIX/include" -L"$PREFIX/lib" \
   -DTORRENT_ABI_VERSION=2 -DTORRENT_USE_OPENSSL -DTORRENT_SSL_PEERS \
   -DTORRENT_USE_LIBCRYPTO -DTORRENT_USE_RTC=0 \
   your_source.cpp -ltorrent-rasterbar
+```
+
+MSVC 下对应命令（在开发者命令提示符中执行，链接导入库
+`torrent-rasterbar.lib`，并确保 `%PREFIX%\bin` 在 `PATH` 中）：
+
+```bat
+cl /nologo /std:c++17 /EHsc /I"%PREFIX%\include" ^
+  /DTORRENT_ABI_VERSION=2 /DTORRENT_USE_OPENSSL /DTORRENT_SSL_PEERS ^
+  /DTORRENT_USE_LIBCRYPTO /DTORRENT_USE_RTC=0 ^
+  your_source.cpp /link /LIBPATH:"%PREFIX%\lib" torrent-rasterbar.lib
 ```
 
 ## 原生负载

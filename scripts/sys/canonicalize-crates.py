@@ -23,6 +23,7 @@ PLATFORMS = [
     "macos-x64",
     "macos-arm64",
     "windows-x64",
+    "windows-x64-msvc",
     "windows-arm64",
 ]
 

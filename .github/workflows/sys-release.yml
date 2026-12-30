@@ -9,7 +9,7 @@ on:
       version:
         description: "Release tag to package, for example ns-v2.1.3-ns.2"
         required: false
-        default: "ns-v2.1.3-ns.2"
+        default: "ns-v2.1.3-ns.3"
 
 permissions:
   contents: read
@@ -30,7 +30,7 @@ jobs:
       - name: Resolve and validate release identity
         id: version
         env:
-          REQUESTED_VERSION: ${{ inputs.version || 'ns-v2.1.3-ns.2' }}
+          REQUESTED_VERSION: ${{ inputs.version || 'ns-v2.1.3-ns.3' }}
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
@@ -50,7 +50,7 @@ jobs:
             echo "include/libtorrent/ns_version.hpp does not declare $version"
             exit 1
           }
-          for platform in linux-x64 linux-arm64 macos-x64 macos-arm64 windows-x64 windows-arm64; do
+          for platform in linux-x64 linux-arm64 macos-x64 macos-arm64 windows-x64 windows-x64-msvc windows-arm64; do
             grep -Fq "version.workspace = true" "crates/platforms/$platform/Cargo.toml"
           done
           echo "release=$release" >> "$GITHUB_OUTPUT"
@@ -243,6 +243,60 @@ jobs:
           path: crates/target/package/${{ matrix.crate }}-${{ needs.meta.outputs.version }}.crate
           if-no-files-found: error
 
+  build-windows-msvc:
+    name: Build windows-x64-msvc
+    needs: [meta, boost]
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: false
+      - name: Initialize try_signal submodule
+        run: git submodule update --init --depth 1 deps/try_signal
+        shell: bash
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Ensure Ninja is available
+        shell: bash
+        run: |
+          command -v ninja >/dev/null 2>&1 || choco install ninja -y --no-progress
+      - uses: actions/download-artifact@v4
+        with:
+          name: boost-headers
+          path: dist/boost
+      - name: Build, pack, smoke test, and package (MSVC)
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          PLATFORM_ID: windows-x64-msvc
+          CRATE_NAME: libtorrent-ns-sys-windows-x64-msvc
+          HOST_OS: windows
+          MSYS_BIN: ""
+          TOOLCHAIN_PREFIX_VALUE: ""
+          CC_VALUE: cl
+          CXX_VALUE: cl
+          CXX_FLAGS_VALUE: ""
+          OPENSSL_TARGET_VALUE: VC-WIN64A
+          OPENSSL_CC_VALUE: cl
+          MAKE: nmake
+          SCAN_FLAGS_VALUE: "/DTORRENT_ABI_VERSION=2 /DTORRENT_USE_OPENSSL /DTORRENT_SSL_PEERS /DTORRENT_USE_LIBCRYPTO /DTORRENT_USE_RTC=0 /DBOOST_ASIO_NO_DEPRECATED /DBOOST_EXCEPTION_DISABLE /DBOOST_ASIO_ENABLE_CANCELIO /DOPENSSL_NO_SSL2 /DOPENSSL_NO_SSL3 /DOPENSSL_NO_TLS1 /DOPENSSL_NO_TLS1_1 /DOPENSSL_NO_DTLS1"
+        run: bash scripts/sys/ci-build-platform.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sys-native-windows-x64-msvc
+          path: crates/platforms/windows-x64-msvc
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sys-crate-windows-x64-msvc
+          path: crates/target/package/libtorrent-ns-sys-windows-x64-msvc-${{ needs.meta.outputs.version }}.crate
+          if-no-files-found: error
+
   build-macos:
     name: Build ${{ matrix.id }}
     needs: [meta, boost]
@@ -331,7 +385,7 @@ jobs:
 
   package:
     name: Assemble crates and release assets
-    needs: [meta, build, build-macos]
+    needs: [meta, build, build-windows-msvc, build-macos]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -359,7 +413,7 @@ jobs:
             rm -rf "crates/platforms/${id}"
             mv "${dir}" "crates/platforms/${id}"
           done
-          test "$(find crates/platforms -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 6
+          test "$(find crates/platforms -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 7
       - name: Verify platform crates and parent metadata
         env:
           RELEASE_VERSION: ${{ needs.meta.outputs.version }}
@@ -370,14 +424,14 @@ jobs:
           # extracted package). Release assets and crates.io checksums then agree.
           python scripts/sys/canonicalize-crates.py \
             --crate-dir dist/crates --version "${RELEASE_VERSION}"
-          for id in linux-x64 linux-arm64 macos-x64 macos-arm64 windows-x64 windows-arm64; do
+          for id in linux-x64 linux-arm64 macos-x64 macos-arm64 windows-x64 windows-x64-msvc windows-arm64; do
             python scripts/sys/verify-platform-crate.py \
               "dist/crates/libtorrent-ns-sys-${id}-${RELEASE_VERSION}.crate" \
               --name "libtorrent-ns-sys-${id}" --version "${RELEASE_VERSION}"
           done
           cargo fmt --manifest-path crates/Cargo.toml --all -- --check
           cargo test --manifest-path crates/Cargo.toml -p libtorrent-ns-sys --locked
-          # The parent's six platform dependencies are not on crates.io yet.
+          # The parent's seven platform dependencies are not on crates.io yet.
           # Package it against a temporary sparse registry containing the
           # platform .crate files from this workflow run.
           python scripts/sys/package-parent.py \
@@ -460,7 +514,7 @@ jobs:
           exit 1
 
   publish-crates:
-    name: Publish seven crates to crates.io
+    name: Publish eight crates to crates.io
     needs: [meta, package]
     if: github.ref_type == 'tag' && vars.LIBTORRENT_NS_SYS_OIDC_READY == 'true'
     runs-on: ubuntu-24.04

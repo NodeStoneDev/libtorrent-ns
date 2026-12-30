@@ -44,8 +44,17 @@ PREFIX="$(native_path "$INSTALL_PREFIX")"
 [[ -f "$SRC/Configure" ]] || die "OpenSSL Configure not found under $SRC"
 
 PERL="${PERL:-perl}"
-MAKE="${MAKE:-make}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}"
+
+is_msvc=0
+case "$OPENSSL_TARGET" in
+    VC-WIN*) is_msvc=1 ;;
+esac
+if [[ "$is_msvc" == 1 ]]; then
+    MAKE="${MAKE:-nmake}"
+else
+    MAKE="${MAKE:-make}"
+fi
 
 command -v "$PERL" >/dev/null 2>&1 || die "Perl interpreter not found: $PERL"
 command -v "$MAKE" >/dev/null 2>&1 || die "make not found: $MAKE"
@@ -53,17 +62,22 @@ command -v "$MAKE" >/dev/null 2>&1 || die "make not found: $MAKE"
 mkdir -p "$BUILD"
 cd "$BUILD"
 
-case "$OPENSSL_TARGET" in
-    mingw*)
-        CFLAGS_VALUE="-Os -ffunction-sections -fdata-sections -fno-ident"
-        ;;
-    *)
-        CFLAGS_VALUE="-Os -fPIC -ffunction-sections -fdata-sections -fno-ident"
-        ;;
-esac
+CFLAGS_VALUE=""
+if [[ "$is_msvc" == 0 ]]; then
+    case "$OPENSSL_TARGET" in
+        mingw*)
+            CFLAGS_VALUE="-Os -ffunction-sections -fdata-sections -fno-ident"
+            ;;
+        *)
+            CFLAGS_VALUE="-Os -fPIC -ffunction-sections -fdata-sections -fno-ident"
+            ;;
+    esac
+    export CFLAGS="$CFLAGS_VALUE"
+else
+    unset CFLAGS
+fi
 
 note "configuring OpenSSL ($OPENSSL_TARGET) with prefix $PREFIX"
-export CFLAGS="$CFLAGS_VALUE"
 configure_args=(
     "$OPENSSL_TARGET"
     no-shared no-apps no-tests no-docs no-demos no-module no-legacy
@@ -82,12 +96,21 @@ fi
 "$PERL" "$SRC/Configure" "${configure_args[@]}"
 
 note "building OpenSSL libraries"
-"$MAKE" -j"$JOBS" build_libs PERL="$PERL"
+if [[ "$is_msvc" == 1 ]]; then
+    "$MAKE" build_libs PERL="$PERL"
+else
+    "$MAKE" -j"$JOBS" build_libs PERL="$PERL"
+fi
 
 note "installing OpenSSL headers and static archives"
 "$MAKE" install_dev PERL="$PERL"
 
-[[ -f "$PREFIX/lib/libssl.a" && -f "$PREFIX/lib/libcrypto.a" ]] \
-    || die "static OpenSSL archives were not installed under $PREFIX/lib"
-
-note "done: $PREFIX/lib/libssl.a and libcrypto.a"
+if [[ "$is_msvc" == 1 ]]; then
+    [[ -f "$PREFIX/lib/libssl.lib" && -f "$PREFIX/lib/libcrypto.lib" ]] \
+        || die "static OpenSSL libraries were not installed under $PREFIX/lib"
+    note "done: $PREFIX/lib/libssl.lib and libcrypto.lib"
+else
+    [[ -f "$PREFIX/lib/libssl.a" && -f "$PREFIX/lib/libcrypto.a" ]] \
+        || die "static OpenSSL archives were not installed under $PREFIX/lib"
+    note "done: $PREFIX/lib/libssl.a and libcrypto.a"
+fi

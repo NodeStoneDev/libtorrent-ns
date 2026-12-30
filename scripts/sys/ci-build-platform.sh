@@ -19,12 +19,24 @@ if [[ -n "${MSYS_BIN:-}" ]]; then
         export PATH="${MSYS_BIN}:${HOME}/.cargo/bin:${PATH}"
     fi
     TMP_ROOT="$(cygpath -u "${RUNNER_TEMP}")"
+elif [[ "${HOST_OS}" == "windows" ]] && command -v cygpath >/dev/null 2>&1; then
+    TMP_ROOT="$(cygpath -u "${RUNNER_TEMP}")"
 else
     TMP_ROOT="${RUNNER_TEMP}"
 fi
 command -v python >/dev/null || die "python is not on PATH"
 command -v cargo >/dev/null || die "cargo is not on PATH"
 note "platform=${PLATFORM_ID} host=${HOST_OS} temp=${TMP_ROOT}"
+
+# Native Windows Python (used by the MSVC job outside MSYS2) needs Windows
+# paths; the MSYS2 jobs keep POSIX paths for their MSYS Python.
+win_arg() {
+    if [[ "${HOST_OS}" == "windows" && "${CXX_VALUE}" == "cl" ]] && command -v cygpath >/dev/null 2>&1; then
+        cygpath -m "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
 
 OPENSSL_SRC="${TMP_ROOT}/openssl-src"
 OPENSSL_BUILD="${TMP_ROOT}/openssl-build"
@@ -61,7 +73,14 @@ case "${HOST_OS}" in
         install_name_tool -id @rpath/libtorrent-rasterbar.dylib "${lib}"
         ;;
     windows)
-        bash scripts/sys/collect-windows-runtime.sh "${LT_PREFIX}" "${MSYS_BIN}"
+        case "${CXX_VALUE}" in
+            cl|cl.exe)
+                bash scripts/sys/collect-windows-runtime.sh "${LT_PREFIX}" "" msvc
+                ;;
+            *)
+                bash scripts/sys/collect-windows-runtime.sh "${LT_PREFIX}" "${MSYS_BIN}"
+                ;;
+        esac
         ;;
     *)
         die "unsupported HOST_OS=${HOST_OS}"
@@ -69,19 +88,19 @@ case "${HOST_OS}" in
 esac
 
 python scripts/sys/collect-boost-headers.py \
-    --boost-include "${BOOST_INCLUDE}" \
-    --lt-include "${LT_PREFIX}/include" \
-    --openssl-include "${OPENSSL_PREFIX}/include" \
+    --boost-include "$(win_arg "${BOOST_INCLUDE}")" \
+    --lt-include "$(win_arg "${LT_PREFIX}/include")" \
+    --openssl-include "$(win_arg "${OPENSSL_PREFIX}/include")" \
     --cxx "${CXX_VALUE}" \
     --cxxflags "${SCAN_FLAGS_VALUE}" \
-    --out "${TMP_ROOT}/boost-closure"
+    --out "$(win_arg "${TMP_ROOT}/boost-closure")"
 
 python scripts/sys/pack-prefix.py \
-    --prefix "${LT_PREFIX}" \
-    --boost-include "${TMP_ROOT}/boost-closure" \
-    --openssl-include "${OPENSSL_PREFIX}/include" \
-    --boost-license dist/boost/LICENSE_1_0.txt \
-    --openssl-license "${OPENSSL_SRC}/LICENSE.txt" \
+    --prefix "$(win_arg "${LT_PREFIX}")" \
+    --boost-include "$(win_arg "${TMP_ROOT}/boost-closure")" \
+    --openssl-include "$(win_arg "${OPENSSL_PREFIX}/include")" \
+    --boost-license "$(win_arg "dist/boost/LICENSE_1_0.txt")" \
+    --openssl-license "$(win_arg "${OPENSSL_SRC}/LICENSE.txt")" \
     --target "${PLATFORM_ID}" \
     --release "${RELEASE_VERSION}" \
     --commit "${GITHUB_SHA}" \

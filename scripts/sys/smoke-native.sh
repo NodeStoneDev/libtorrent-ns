@@ -39,6 +39,28 @@ int main()
 }
 CPP
 
+case "$(basename "${CXX:-c++}" | tr '[:upper:]' '[:lower:]')" in
+    cl|cl.exe)
+        # Native MSVC payload: cl.exe needs Windows-style paths and accepts
+        # dash-prefixed options. Runtime DLLs (libtorrent + MSVC CRT) are
+        # discovered through the packaged bin directory on PATH.
+        if command -v cygpath >/dev/null 2>&1; then
+            WIN_NATIVE="$(cygpath -m "$NATIVE")"
+            WIN_TMP="$(cygpath -m "$TMP")"
+        else
+            WIN_NATIVE="$NATIVE"
+            WIN_TMP="$TMP"
+        fi
+        "$CXX" -nologo -std:c++17 -EHsc -W4 -WX \
+            -I "$WIN_NATIVE/include" "$WIN_TMP/smoke.cpp" \
+            -Fo"$WIN_TMP/smoke.obj" -Fe"$WIN_TMP/smoke.exe" \
+            -link -LIBPATH:"$WIN_NATIVE/lib" torrent-rasterbar.lib
+        export PATH="$NATIVE/bin:$PATH"
+        "$TMP/smoke.exe"
+        exit 0
+        ;;
+esac
+
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
         CXX="${CXX:-g++}"
