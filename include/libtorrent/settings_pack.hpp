@@ -425,6 +425,11 @@ namespace aux {
 			// Empty (the default) means "proxy every web seed", i.e. nothing
 			// changes from stock libtorrent.
 			ns_no_proxy,
+			// Optional path to a PEM bundle with extra CA certificates for
+			// client TLS connections (trackers and web seeds). Empty (the
+			// default) keeps the system trust store only. NodeStone loads the
+			// Android trust anchors provided by the host application here.
+			ns_tls_ca_bundle,
 
 			max_string_setting_internal
 		};
